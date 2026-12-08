@@ -1,0 +1,405 @@
+package admin
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"aigateway/internal/config"
+	"aigateway/internal/gateway"
+)
+
+//go:embed web/*
+var webAssets embed.FS
+
+// Metrics is the narrow management-plane contract. Implementations may be nil; usage/log methods
+// return already aggregated, newest-first records and must bound their own storage work.
+type Metrics interface {
+	Usage(keyID string, from, to time.Time) []UsageTotal
+	Logs(query LogQuery) LogPage
+	DeleteLogs(before time.Time) (int, error)
+	SetRetention(config.Retention) error
+}
+type UsageTotal struct {
+	KeyID           string `json:"key_id"`
+	KeyName         string `json:"key_name"`
+	Requests        int64  `json:"requests"`
+	InputTokens     int64  `json:"input_tokens"`
+	OutputTokens    int64  `json:"output_tokens"`
+	TotalTokens     int64  `json:"total_tokens"`
+	UnknownRequests int64  `json:"unknown_requests"`
+}
+type LogQuery struct {
+	KeyID  string
+	Limit  int
+	Before string
+}
+type LogRecord struct {
+	ID           string    `json:"id"`
+	Time         time.Time `json:"time"`
+	IP           string    `json:"ip"`
+	KeyID        string    `json:"key_id"`
+	KeyName      string    `json:"key_name"`
+	Model        string    `json:"model"`
+	Status       int       `json:"status"`
+	InputTokens  int64     `json:"input_tokens"`
+	OutputTokens int64     `json:"output_tokens"`
+	TotalTokens  int64     `json:"total_tokens"`
+	UsageKnown   bool      `json:"usage_known"`
+	DurationMS   int64     `json:"duration_ms"`
+	Protocol     string    `json:"protocol"`
+}
+type LogPage struct {
+	Rows       []LogRecord `json:"rows"`
+	NextBefore string      `json:"next_before"`
+	Bytes      int64       `json:"bytes"`
+}
+
+type session struct {
+	expires      time.Time
+	passwordHash [32]byte
+}
+
+type Server struct {
+	store        *config.Store
+	modelScanner *gateway.Handler
+	passwordFile string
+	location     *time.Location
+	metrics      Metrics
+	mu           sync.Mutex
+	sessions     map[string]session
+	attempts     map[string][]time.Time
+	global       []time.Time
+}
+
+func New(store *config.Store, passwordFile string, location *time.Location, metrics Metrics) http.Handler {
+	if location == nil {
+		location = time.UTC
+	}
+	s := &Server{store: store, modelScanner: gateway.New(store, nil), passwordFile: passwordFile, location: location, metrics: metrics, sessions: map[string]session{}, attempts: map[string][]time.Time{}}
+	return s
+}
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+	switch r.URL.Path {
+	case "/", "/style.css", "/app.js":
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		if name == "" {
+			name = "index.html"
+		}
+		data, err := webAssets.ReadFile("web/" + name)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		switch name {
+		case "index.html":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		case "style.css":
+			w.Header().Set("Content-Type", "text/css; charset=utf-8")
+		case "app.js":
+			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		}
+		_, _ = w.Write(data)
+		return
+	}
+	if r.URL.Path == "/api/admin/login" && r.Method == http.MethodPost {
+		s.login(w, r)
+		return
+	}
+	if r.URL.Path == "/api/admin/logout" && r.Method == http.MethodPost {
+		if !s.allowed(w, r, true) {
+			return
+		}
+		s.mu.Lock()
+		delete(s.sessions, cookieToken(r))
+		s.mu.Unlock()
+		http.SetCookie(w, &http.Cookie{Name: "aigateway_admin", Value: "", Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: -1})
+		s.json(w, 200, map[string]any{"ok": true})
+		return
+	}
+	if !s.allowed(w, r, r.Method != "GET") {
+		return
+	}
+	p := strings.TrimPrefix(r.URL.Path, "/api/admin")
+	switch {
+	case p == "/config" && r.Method == "GET":
+		s.getConfig(w)
+	case p == "/channels" || strings.HasPrefix(p, "/channels/"):
+		if !s.channelDiscovery(w, r, p) {
+			s.channel(w, r, p)
+		}
+	case p == "/models" || strings.HasPrefix(p, "/models/"):
+		s.model(w, r, p)
+	case p == "/keys" || strings.HasPrefix(p, "/keys/"):
+		s.key(w, r, p)
+	case p == "/usage" && r.Method == "GET":
+		s.usage(w, r)
+	case p == "/logs" && r.Method == "GET":
+		s.logs(w, r)
+	case p == "/logs" && r.Method == "DELETE":
+		s.deleteLogs(w, r)
+	case p == "/retention" && r.Method == "PUT":
+		s.retention(w, r)
+	default:
+		s.fail(w, 404, "not found")
+	}
+}
+func (s *Server) json(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+func (s *Server) fail(w http.ResponseWriter, status int, msg string) {
+	s.json(w, status, map[string]string{"error": msg})
+}
+func (s *Server) allowed(w http.ResponseWriter, r *http.Request, mutation bool) bool {
+	if mutation && !s.mutation(w, r) {
+		return false
+	}
+	tok := cookieToken(r)
+	s.mu.Lock()
+	exp, ok := s.sessions[tok]
+	if ok && time.Now().After(exp.expires) {
+		delete(s.sessions, tok)
+		ok = false
+	}
+	s.mu.Unlock()
+	b, err := os.ReadFile(s.passwordFile)
+	if !ok || err != nil || sha256.Sum256(b) != exp.passwordHash {
+		s.fail(w, 401, "unauthorized")
+		return false
+	}
+	return true
+}
+func (s *Server) mutation(w http.ResponseWriter, r *http.Request) bool {
+	if r.Header.Get("Content-Type") == "" || !strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
+		s.fail(w, 415, "application/json required")
+		return false
+	}
+	origin, err := url.Parse(r.Header.Get("Origin"))
+	if err != nil || origin.Host == "" || !strings.EqualFold(origin.Host, r.Host) || !(origin.Scheme == "http" || origin.Scheme == "https") {
+		s.fail(w, 403, "origin rejected")
+		return false
+	}
+
+	return true
+}
+func cookieToken(r *http.Request) string {
+	c, e := r.Cookie("aigateway_admin")
+	if e != nil {
+		return ""
+	}
+	return c.Value
+}
+func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+	if !s.mutation(w, r) {
+		return
+	}
+	if !s.rate(w, r) {
+		return
+	}
+	var in struct {
+		Password string `json:"password"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	b, e := os.ReadFile(s.passwordFile)
+	if e != nil || !verifyPassword(in.Password, string(b)) {
+		s.fail(w, 401, "invalid credentials")
+		return
+	}
+	token, e := config.RandomToken(32)
+	if e != nil {
+		s.fail(w, 500, "internal error")
+		return
+	}
+	s.mu.Lock()
+	now := time.Now()
+	for id, entry := range s.sessions {
+		if now.After(entry.expires) || entry.passwordHash != sha256.Sum256(b) {
+			delete(s.sessions, id)
+		}
+	}
+	if len(s.sessions) >= 128 {
+		for id := range s.sessions {
+			delete(s.sessions, id)
+			break
+		}
+	}
+	s.sessions[token] = session{expires: now.Add(12 * time.Hour), passwordHash: sha256.Sum256(b)}
+	s.mu.Unlock()
+	http.SetCookie(w, &http.Cookie{Name: "aigateway_admin", Value: token, Path: "/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, Expires: time.Now().Add(12 * time.Hour)})
+	s.json(w, 200, map[string]bool{"ok": true})
+}
+func (s *Server) rate(w http.ResponseWriter, r *http.Request) bool {
+	now := time.Now()
+	ip := clientIP(r)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	trim := func(a []time.Time) []time.Time {
+		j := 0
+		for _, t := range a {
+			if now.Sub(t) < time.Minute {
+				a[j] = t
+				j++
+			}
+		}
+		return a[:j]
+	}
+	for addr, attempts := range s.attempts {
+		if len(trim(attempts)) == 0 {
+			delete(s.attempts, addr)
+		}
+	}
+	a := trim(s.attempts[ip])
+	g := trim(s.global)
+	if len(a) >= 5 || len(g) >= 30 {
+		if len(a) > 0 {
+			s.attempts[ip] = a
+		}
+		s.global = g
+		w.Header().Set("Retry-After", "60")
+		s.fail(w, 429, "too many login attempts")
+		return false
+	}
+	a = append(a, now)
+	g = append(g, now)
+	s.attempts[ip] = a
+	s.global = g
+	return true
+}
+func clientIP(r *http.Request) string {
+	host, _, e := net.SplitHostPort(r.RemoteAddr)
+	if e == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	defer r.Body.Close()
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	if e := d.Decode(v); e != nil {
+		s := "invalid JSON"
+		var me *http.MaxBytesError
+		if errors.As(e, &me) {
+			s = "request body too large"
+		}
+		writeErr(w, s)
+		return false
+	}
+	if e := d.Decode(&struct{}{}); e != io.EOF {
+		writeErr(w, "invalid JSON")
+		return false
+	}
+	return true
+}
+func writeErr(w http.ResponseWriter, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(400)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+func (s *Server) getConfig(w http.ResponseWriter) {
+	d := s.store.Snapshot()
+	type channelOut struct {
+		config.Channel
+		APIKeySet bool `json:"api_key_set"`
+	}
+	cs := make([]channelOut, 0, len(d.Channels))
+	for _, c := range d.Channels {
+		set := c.APIKey != ""
+		c.APIKey = ""
+		if c.ProxyURL != "" {
+			u, e := url.Parse(c.ProxyURL)
+			if e == nil && u.User != nil {
+				u.User = nil
+				c.ProxyURL = u.String()
+			}
+		}
+		cs = append(cs, channelOut{c, set})
+	}
+	keys := make([]config.Key, 0, len(d.Keys))
+	for _, k := range d.Keys {
+		if !k.Deleted {
+			k.Digest = ""
+			keys = append(keys, k)
+		}
+	}
+	s.json(w, 200, map[string]any{"channels": cs, "models": d.Models, "keys": keys, "retention": d.Retention})
+}
+func newID() (string, error) {
+	b := make([]byte, 12)
+	if _, e := rand.Read(b); e != nil {
+		return "", e
+	}
+	return hex.EncodeToString(b), nil
+}
+func (s *Server) channel(w http.ResponseWriter, r *http.Request, p string) {
+	id := strings.TrimPrefix(p, "/channels/")
+	if id == p {
+		if r.Method == "GET" {
+			s.fail(w, 405, "method not allowed")
+		} else {
+			s.fail(w, 404, "not found")
+		}
+		return
+	}
+	if r.Method == "DELETE" {
+		e := s.store.Update(func(d *config.Data) error {
+			for i, c := range d.Channels {
+				if c.ID == id {
+					for _, m := range d.Models {
+						if m.ChannelID == id {
+							return errors.New("channel has models")
+						}
+					}
+					d.Channels = append(d.Channels[:i], d.Channels[i+1:]...)
+					return nil
+				}
+			}
+			return errors.New("not found")
+		})
+		s.storeResult(w, e)
+		return
+	}
+	if r.Method != "PUT" {
+		s.fail(w, 405, "method not allowed")
+		return
+	}
+	var v config.Channel
+	if !decode(w, r, &v) {
+		return
+	}
+	v.ID = id
+	e := s.store.Update(func(d *config.Data) error {
+		for i, c := range d.Channels {
+			if c.ID == id {
+				if v.APIKey == "" {
+					v.APIKey = c.APIKey
+				}
+				d.Channels[i] = v
+				return nil
+			}
+		}
+		d.Channels = append(d.Channels, v)
+		return nil
+	})
+	s.storeResult(w, e)
+}

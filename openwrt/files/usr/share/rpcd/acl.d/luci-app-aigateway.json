@@ -1,0 +1,10 @@
+{
+	"luci-app-aigateway": {
+		"description": "管理 AI 网关服务及其管理员密码",
+		"read": { "uci": ["aigateway"] },
+		"write": {
+			"uci": ["aigateway"],
+			"ubus": { "aigateway": ["set_password"] }
+		}
+	}
+}

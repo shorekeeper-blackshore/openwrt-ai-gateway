@@ -1,0 +1,288 @@
+package admin
+
+import (
+	"errors"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"aigateway/internal/config"
+)
+
+func (s *Server) storeResult(w http.ResponseWriter, e error) {
+	if e != nil {
+		s.fail(w, 400, e.Error())
+		return
+	}
+	s.json(w, 200, map[string]bool{"ok": true})
+}
+func (s *Server) model(w http.ResponseWriter, r *http.Request, p string) {
+	id := strings.TrimPrefix(p, "/models/")
+	if id == p {
+		s.fail(w, 404, "not found")
+		return
+	}
+	if r.Method == "DELETE" {
+		e := s.store.Update(func(d *config.Data) error {
+			for i, m := range d.Models {
+				if m.ID == id {
+					for j := range d.Keys {
+						for _, x := range d.Keys[j].Models {
+							if x == id {
+								d.Keys[j].Models = removeString(d.Keys[j].Models, id)
+								break
+							}
+						}
+					}
+					d.Models = append(d.Models[:i], d.Models[i+1:]...)
+					return nil
+				}
+			}
+			return errors.New("not found")
+		})
+		s.storeResult(w, e)
+		return
+	}
+	if r.Method != "PUT" {
+		s.fail(w, 405, "method not allowed")
+		return
+	}
+	var v config.Model
+	if !decode(w, r, &v) {
+		return
+	}
+	v.ID = id
+	e := s.store.Update(func(d *config.Data) error {
+		for i, m := range d.Models {
+			if m.ID == id {
+				d.Models[i] = v
+				return nil
+			}
+		}
+		d.Models = append(d.Models, v)
+		return nil
+	})
+	s.storeResult(w, e)
+}
+
+type keyInput struct {
+	Name       string     `json:"name"`
+	Models     []string   `json:"models"`
+	Enabled    bool       `json:"enabled"`
+	ExpiresAt  *time.Time `json:"expires_at"`
+	TokenLimit int64      `json:"token_limit"`
+}
+
+func (s *Server) key(w http.ResponseWriter, r *http.Request, p string) {
+	id := strings.TrimPrefix(p, "/keys/")
+	if id == p {
+		if r.Method != "POST" {
+			s.fail(w, 405, "method not allowed")
+			return
+		}
+		var v keyInput
+		if !decode(w, r, &v) {
+			return
+		}
+		id, e := newID()
+		if e != nil {
+			s.fail(w, 500, "internal error")
+			return
+		}
+		token, e := config.RandomToken(32)
+		if e != nil {
+			s.fail(w, 500, "internal error")
+			return
+		}
+		token = "sk-" + token
+		k := config.Key{ID: id, Name: v.Name, Models: v.Models, Enabled: v.Enabled, Digest: config.Digest(token), ExpiresAt: v.ExpiresAt, TokenLimit: v.TokenLimit}
+		e = s.store.Update(func(d *config.Data) error { d.Keys = append(d.Keys, k); return nil })
+		if e != nil {
+			s.fail(w, 400, e.Error())
+			return
+		}
+		s.json(w, 201, map[string]string{"key": token, "id": id})
+		return
+	}
+	if strings.HasSuffix(id, "/rotate") {
+		id = strings.TrimSuffix(id, "/rotate")
+		if r.Method != "POST" {
+			s.fail(w, 405, "method not allowed")
+			return
+		}
+		token, e := config.RandomToken(32)
+		if e != nil {
+			s.fail(w, 500, "internal error")
+			return
+		}
+		token = "sk-" + token
+		e = s.store.Update(func(d *config.Data) error {
+			for i := range d.Keys {
+				if d.Keys[i].ID == id && !d.Keys[i].Deleted {
+					d.Keys[i].Digest = config.Digest(token)
+					return nil
+				}
+			}
+			return errors.New("not found")
+		})
+		if e != nil {
+			s.fail(w, 404, "not found")
+			return
+		}
+		s.json(w, 200, map[string]string{"key": token, "id": id})
+		return
+	}
+	if r.Method == "DELETE" {
+		e := s.store.Update(func(d *config.Data) error {
+			for i := range d.Keys {
+				if d.Keys[i].ID == id && !d.Keys[i].Deleted {
+					d.Keys[i].Deleted = true
+					d.Keys[i].Enabled = false
+					d.Keys[i].Digest = ""
+					return nil
+				}
+			}
+			return errors.New("not found")
+		})
+		s.storeResult(w, e)
+		return
+	}
+	if r.Method != "PUT" {
+		s.fail(w, 405, "method not allowed")
+		return
+	}
+	var v keyInput
+	if !decode(w, r, &v) {
+		return
+	}
+	e := s.store.Update(func(d *config.Data) error {
+		for i := range d.Keys {
+			if d.Keys[i].ID == id && !d.Keys[i].Deleted {
+				d.Keys[i].Name = v.Name
+				d.Keys[i].Models = v.Models
+				d.Keys[i].Enabled = v.Enabled
+				d.Keys[i].ExpiresAt = v.ExpiresAt
+				d.Keys[i].TokenLimit = v.TokenLimit
+				return nil
+			}
+		}
+		return errors.New("not found")
+	})
+	s.storeResult(w, e)
+}
+func removeString(a []string, x string) []string {
+	out := a[:0]
+	for _, v := range a {
+		if v != x {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
+	if s.metrics == nil {
+		s.json(w, 200, map[string]any{"rows": []any{}, "from": "", "to": ""})
+		return
+	}
+	now := time.Now().In(s.location)
+	period := r.URL.Query().Get("period")
+	from, to := now, now
+	switch period {
+	case "today", "":
+		from = now
+	case "yesterday":
+		from = now.AddDate(0, 0, -1)
+		to = from
+	case "7d":
+		from = now.AddDate(0, 0, -6)
+	case "30d":
+		from = now.AddDate(0, 0, -29)
+	case "custom":
+		var e error
+		from, e = time.ParseInLocation("2006-01-02", r.URL.Query().Get("from"), s.location)
+		if e != nil {
+			s.fail(w, 400, "invalid date")
+			return
+		}
+		to, e = time.ParseInLocation("2006-01-02", r.URL.Query().Get("to"), s.location)
+		if e != nil || to.Before(from) || to.Sub(from) > 366*24*time.Hour {
+			s.fail(w, 400, "invalid date range")
+			return
+		}
+	default:
+		s.fail(w, 400, "invalid period")
+		return
+	}
+	from = time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, s.location)
+	to = time.Date(to.Year(), to.Month(), to.Day(), 23, 59, 59, 999999999, s.location)
+	s.json(w, 200, map[string]any{"rows": s.metrics.Usage(r.URL.Query().Get("key_id"), from, to), "from": from.Format("2006-01-02"), "to": to.Format("2006-01-02")})
+}
+func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
+	if s.metrics == nil {
+		s.json(w, 200, LogPage{Rows: []LogRecord{}})
+		return
+	}
+	limit := 100
+	if v := r.URL.Query().Get("limit"); v != "" {
+		n, e := strconv.Atoi(v)
+		if e != nil || n < 1 || n > 500 {
+			s.fail(w, 400, "invalid limit")
+			return
+		}
+		limit = n
+	}
+	s.json(w, 200, s.metrics.Logs(LogQuery{KeyID: r.URL.Query().Get("key_id"), Limit: limit, Before: r.URL.Query().Get("before")}))
+}
+func (s *Server) deleteLogs(w http.ResponseWriter, r *http.Request) {
+	if s.metrics == nil {
+		s.fail(w, 503, "logs unavailable")
+		return
+	}
+	var before time.Time
+	if v := r.URL.Query().Get("before"); v != "" {
+		var e error
+		before, e = time.Parse(time.RFC3339, v)
+		if e != nil {
+			s.fail(w, 400, "invalid before timestamp")
+			return
+		}
+	}
+	n, e := s.metrics.DeleteLogs(before)
+	if e != nil {
+		s.fail(w, 500, "operation failed")
+		return
+	}
+	s.json(w, 200, map[string]int{"deleted": n})
+}
+func (s *Server) retention(w http.ResponseWriter, r *http.Request) {
+	var v config.Retention
+	if !decode(w, r, &v) {
+		return
+	}
+	if s.metrics != nil {
+		if e := s.metrics.SetRetention(v); e != nil {
+			s.fail(w, 400, "invalid retention settings")
+			return
+		}
+	}
+	e := s.store.Update(func(d *config.Data) error { d.Retention = v; return nil })
+	if e != nil {
+		s.fail(w, 400, e.Error())
+		return
+	}
+	s.json(w, 200, map[string]bool{"ok": true})
+}
+
+// scrubProxyURL can be reused by callers that need a display-safe proxy URL.
+func scrubProxyURL(raw string) string {
+	u, e := url.Parse(raw)
+	if e != nil {
+		return ""
+	}
+	if u.User != nil {
+		u.User = nil
+	}
+	return u.String()
+}

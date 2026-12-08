@@ -1,0 +1,6 @@
+#!/bin/sh
+
+if [ -z "$IPKG_INSTROOT" ]; then
+	rm -f /tmp/luci-indexcache
+	killall -HUP rpcd 2>/dev/null || true
+fi

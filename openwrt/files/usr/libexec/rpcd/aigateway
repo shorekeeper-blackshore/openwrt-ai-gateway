@@ -1,0 +1,51 @@
+#!/usr/bin/ucode
+
+import { stdin, popen } from 'fs';
+
+if (ARGV[0] == 'list') {
+	print('{"set_password":{"password":""}}\n');
+	exit(0);
+}
+
+if (ARGV[0] != 'call' || ARGV[1] != 'set_password')
+	exit(1);
+
+function reply(response) {
+	printf('%J\n', response);
+	exit(0);
+}
+
+let request;
+try {
+	request = json(stdin.read('all'));
+} catch (error) {
+	reply({ ok: false, error: 'invalid_request' });
+}
+
+let password = request?.password;
+if (type(password) != 'string' || length(password) > 512)
+	reply({ ok: false, error: 'invalid_password' });
+
+let characters = 0;
+for (let i = 0; i < length(password); i++) {
+	const byte = ord(password, i);
+	if (byte == 0 || byte == 10 || byte == 13)
+		reply({ ok: false, error: 'invalid_password' });
+	// Count UTF-8 code points by skipping continuation bytes.
+	if ((byte & 0xc0) != 0x80)
+		characters++;
+}
+if (characters < 10)
+	reply({ ok: false, error: 'invalid_password' });
+
+// The command is constant and the password travels only over its stdin pipe.
+const setter = popen('umask 077; exec /usr/bin/aigateway set-password --file /etc/aigateway/admin.hash >/dev/null 2>&1', 'w');
+if (!setter)
+	reply({ ok: false, error: 'write_failed' });
+
+const written = setter.write(password);
+const status = setter.close();
+if (written != length(password) || status != 0)
+	reply({ ok: false, error: 'write_failed' });
+
+reply({ ok: true });

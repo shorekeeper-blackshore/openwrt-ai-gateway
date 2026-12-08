@@ -1,0 +1,271 @@
+package config
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Channel struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Protocol string `json:"protocol"`
+	BaseURL  string `json:"base_url"`
+	APIKey   string `json:"api_key,omitempty"`
+	ProxyURL string `json:"proxy_url,omitempty"`
+}
+
+type Model struct {
+	ID              string   `json:"id"`
+	ChannelID       string   `json:"channel_id"`
+	UpstreamModel   string   `json:"upstream_model"`
+	Enabled         bool     `json:"enabled"`
+	Capabilities    []string `json:"capabilities"`
+	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
+}
+
+type Key struct {
+	ID         string     `json:"id"`
+	Name       string     `json:"name"`
+	Models     []string   `json:"models"`
+	Enabled    bool       `json:"enabled"`
+	Deleted    bool       `json:"deleted,omitempty"`
+	Digest     string     `json:"digest,omitempty"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	TokenLimit int64      `json:"token_limit,omitempty"`
+}
+
+type Retention struct {
+	MaxAgeDays     int   `json:"max_age_days"`
+	MaxBytes       int64 `json:"max_bytes"`
+	ProtectMinutes int   `json:"protect_minutes"`
+}
+
+type Data struct {
+	Channels  []Channel `json:"channels"`
+	Models    []Model   `json:"models"`
+	Keys      []Key     `json:"keys"`
+	Retention Retention `json:"retention"`
+}
+
+type Store struct {
+	mu   sync.RWMutex
+	data Data
+	path string
+}
+
+func Open(dir string) (*Store, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	s := &Store{path: filepath.Join(dir, "config.json"), data: Data{Channels: []Channel{}, Models: []Model{}, Keys: []Key{}, Retention: Retention{7, 1 << 20, 60}}}
+	b, err := os.ReadFile(s.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return s, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(b, &s.data); err != nil {
+		return nil, err
+	}
+	if err := s.data.Validate(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func clone(d Data) Data {
+	d.Channels = append([]Channel{}, d.Channels...)
+	d.Models = append([]Model{}, d.Models...)
+	d.Keys = append([]Key{}, d.Keys...)
+	for i := range d.Models {
+		d.Models[i].Capabilities = append([]string{}, d.Models[i].Capabilities...)
+	}
+	for i := range d.Keys {
+		d.Keys[i].Models = append([]string{}, d.Keys[i].Models...)
+	}
+	return d
+}
+
+func (s *Store) Snapshot() Data {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return clone(s.data)
+}
+
+func (s *Store) Update(fn func(*Data) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := clone(s.data)
+	if err := fn(&next); err != nil {
+		return err
+	}
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(next, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := AtomicWrite(s.path, b); err != nil {
+		return err
+	}
+	s.data = next
+	return nil
+}
+
+func AtomicWrite(path string, b []byte) error {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".aigateway-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		defer d.Close()
+		_ = d.Sync()
+	}
+	return nil
+}
+
+var idPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$`)
+var upstreamModelPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,255}$`)
+
+func (d Data) Validate() error {
+	if len(d.Channels) > 64 || len(d.Models) > 256 || len(d.Keys) > 2048 {
+		return errors.New("配置数量超过上限")
+	}
+	channels := make(map[string]bool)
+	models := make(map[string]bool)
+	keys := make(map[string]bool)
+	for _, c := range d.Channels {
+		if !idPattern.MatchString(c.ID) || channels[c.ID] || len(c.Name) > 100 || strings.TrimSpace(c.Name) == "" {
+			return errors.New("无效或重复的渠道 ID/名称")
+		}
+		switch c.Protocol {
+		case "chat", "responses", "anthropic", "gemini":
+		default:
+			return errors.New("不支持的上游协议")
+		}
+		if err := checkURL(c.BaseURL, false); err != nil {
+			return fmt.Errorf("上游地址: %w", err)
+		}
+		if c.ProxyURL != "" {
+			if err := checkURL(c.ProxyURL, true); err != nil {
+				return fmt.Errorf("出站代理: %w", err)
+			}
+		}
+		if len(c.APIKey) > 4096 || strings.ContainsAny(c.APIKey, "\r\n\x00") {
+			return errors.New("无效的上游 Key")
+		}
+		channels[c.ID] = true
+	}
+	for _, m := range d.Models {
+		if !idPattern.MatchString(m.ID) || models[m.ID] || !channels[m.ChannelID] || !upstreamModelPattern.MatchString(m.UpstreamModel) {
+			return errors.New("无效或重复的模型 ID、上游模型或关联渠道")
+		}
+		switch m.ReasoningEffort {
+		case "", "minimal", "low", "medium", "high", "xhigh":
+		default:
+			return errors.New("无效的思考等级")
+		}
+		if len(m.Capabilities) > 16 {
+			return errors.New("模型能力数量超过上限")
+		}
+		for _, c := range m.Capabilities {
+			switch c {
+			case "stream", "tools", "vision", "structured_output", "reasoning", "multimodal", "native_tools":
+			default:
+				return errors.New("未知模型能力")
+			}
+		}
+		models[m.ID] = true
+	}
+	for _, k := range d.Keys {
+		if !idPattern.MatchString(k.ID) || keys[k.ID] || len(k.Name) > 100 || strings.TrimSpace(k.Name) == "" {
+			return errors.New("无效或重复的 Key ID/名称")
+		}
+		if k.TokenLimit < 0 || k.TokenLimit > 1<<53-1 || (k.ExpiresAt != nil && k.ExpiresAt.IsZero()) {
+			return errors.New("无效的 Key 有效期或 Token 额度")
+		}
+		if !k.Deleted && len(k.Digest) != 64 {
+			return errors.New("无效的 Key 摘要")
+		}
+		if len(k.Models) > 256 {
+			return errors.New("模型白名单数量超过上限")
+		}
+		for _, m := range k.Models {
+			if !models[m] {
+				return errors.New("Key 白名单含不存在的模型")
+			}
+		}
+		keys[k.ID] = true
+	}
+	r := d.Retention
+	if r.MaxAgeDays < 0 || r.MaxAgeDays > 365 || r.MaxBytes < 0 || r.MaxBytes > 8<<20 || r.ProtectMinutes < 0 || r.ProtectMinutes > 1440 {
+		return errors.New("日志保留设置超出范围")
+	}
+	return nil
+}
+
+func checkURL(raw string, proxy bool) error {
+	if len(raw) > 2048 {
+		return errors.New("URL 太长")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return errors.New("请输入不含查询参数或片段的 URL")
+	}
+	if proxy {
+		switch u.Scheme {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return errors.New("代理协议须为 HTTP、HTTPS 或 SOCKS5")
+		}
+		if u.Path != "" && u.Path != "/" {
+			return errors.New("代理 URL 不应包含路径")
+		}
+	} else if (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+		return errors.New("上游 URL 须使用 HTTP(S)，认证请使用独立字段")
+	}
+	return nil
+}
+
+func RandomToken(size int) (string, error) {
+	b := make([]byte, size)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+func Digest(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}

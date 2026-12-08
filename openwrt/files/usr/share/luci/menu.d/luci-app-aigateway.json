@@ -1,0 +1,15 @@
+{
+	"admin/services/aigateway": {
+		"title": "AI 网关",
+		"order": 45,
+		"icon": "/luci-static/resources/aigateway/gateway.svg",
+		"action": { "type": "firstchild" },
+		"depends": { "acl": ["luci-app-aigateway"] }
+	},
+	"admin/services/aigateway/settings": {
+		"title": "网关设置",
+		"order": 10,
+		"action": { "type": "view", "path": "aigateway/settings" },
+		"depends": { "acl": ["luci-app-aigateway"] }
+	}
+}

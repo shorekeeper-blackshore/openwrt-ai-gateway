@@ -1,0 +1,7 @@
+config gateway 'main'
+	option enabled '0'
+	option api_host '127.0.0.1'
+	option api_port '8317'
+	option admin_host '127.0.0.1'
+	option admin_port '8318'
+	option timezone 'Asia/Shanghai'

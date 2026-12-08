@@ -1,0 +1,556 @@
+package gateway
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"aigateway/internal/config"
+	"aigateway/internal/protocol"
+)
+
+const maxRequest = 8 << 20
+const maxResponse = 8 << 20
+
+type Record struct {
+	Time                                time.Time
+	IP, KeyID, KeyName, Model, Protocol string
+	Status                              int
+	Input, Output, Total                int64
+	Known                               bool
+	Duration                            time.Duration
+}
+
+type Handler struct {
+	store         *config.Store
+	record        func(Record) error
+	slots         chan struct{}
+	transportMu   sync.Mutex
+	transports    map[string]*http.Transport
+	usage         func(string) (int64, error)
+	quotaMu       sync.Mutex
+	quotaInFlight map[string]bool
+}
+
+func New(store *config.Store, record func(Record) error, usage ...func(string) (int64, error)) *Handler {
+	h := &Handler{store: store, record: record, slots: make(chan struct{}, 8), transports: make(map[string]*http.Transport), quotaInFlight: make(map[string]bool)}
+	if len(usage) > 0 {
+		h.usage = usage[0]
+	}
+	return h
+}
+
+func (h *Handler) acquireQuotaSlot(keyID string) bool {
+	h.quotaMu.Lock()
+	defer h.quotaMu.Unlock()
+	if h.quotaInFlight[keyID] {
+		return false
+	}
+	h.quotaInFlight[keyID] = true
+	return true
+}
+
+func (h *Handler) releaseQuotaSlot(keyID string) {
+	h.quotaMu.Lock()
+	delete(h.quotaInFlight, keyID)
+	h.quotaMu.Unlock()
+}
+
+func (h *Handler) client(proxy string) *http.Client {
+	h.transportMu.Lock()
+	defer h.transportMu.Unlock()
+	t := h.transports[proxy]
+	if t == nil {
+		if len(h.transports) >= 64 {
+			for k, stale := range h.transports {
+				stale.CloseIdleConnections()
+				delete(h.transports, k)
+				break
+			}
+		}
+		t = &http.Transport{
+			DialContext:       (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			ForceAttemptHTTP2: true, MaxIdleConns: 16, MaxIdleConnsPerHost: 4,
+			MaxConnsPerHost: 8, IdleConnTimeout: 45 * time.Second,
+			TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 75 * time.Second,
+			MaxResponseHeaderBytes: 64 << 10,
+		}
+		if proxy != "" {
+			u, _ := url.Parse(proxy)
+			t.Proxy = http.ProxyURL(u)
+		}
+		h.transports[proxy] = t
+	}
+	return &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+func match(r *http.Request) (p protocol.Protocol, model string, stream, listing, ok bool) {
+	path := strings.TrimRight(r.URL.Path, "/")
+	switch path {
+	case "/chat/completions", "/v1/chat/completions":
+		return protocol.OpenAIChat, "", false, false, r.Method == http.MethodPost
+	case "/responses", "/v1/responses":
+		return protocol.OpenAIResponses, "", false, false, r.Method == http.MethodPost
+	case "/messages", "/v1/messages":
+		return protocol.AnthropicMessages, "", false, false, r.Method == http.MethodPost
+	}
+	for _, prefix := range []string{"/v1beta/models", "/v1/models", "/models"} {
+		if path == prefix && r.Method == http.MethodGet {
+			return modelDiscoveryProtocol(r, prefix), "", false, true, true
+		}
+		if !strings.HasPrefix(path, prefix+"/") {
+			continue
+		}
+		id := strings.TrimPrefix(path, prefix+"/")
+		if id == "" || strings.Contains(id, "/") {
+			break
+		}
+		if r.Method == http.MethodGet {
+			return modelDiscoveryProtocol(r, prefix), id, false, true, true
+		}
+		if r.Method != http.MethodPost {
+			break
+		}
+		at := strings.LastIndexByte(id, ':')
+		if at < 1 {
+			break
+		}
+		switch id[at+1:] {
+		case "generateContent":
+			return protocol.Gemini, id[:at], false, false, true
+		case "streamGenerateContent":
+			return protocol.Gemini, id[:at], true, false, true
+		}
+	}
+	return protocol.OpenAIChat, "", false, false, false
+}
+
+func modelDiscoveryProtocol(r *http.Request, prefix string) protocol.Protocol {
+	switch {
+	case prefix == "/v1beta/models", r.Header.Get("x-goog-api-key") != "", r.URL.Query().Has("key"):
+		return protocol.Gemini
+	case r.Header.Get("x-api-key") != "", r.Header.Get("anthropic-version") != "":
+		return protocol.AnthropicMessages
+	default:
+		return protocol.OpenAIChat
+	}
+}
+
+func credential(r *http.Request, p protocol.Protocol) string {
+	switch p {
+	case protocol.AnthropicMessages:
+		if key := strings.TrimSpace(r.Header.Get("x-api-key")); key != "" {
+			return key
+		}
+	case protocol.Gemini:
+		if key := strings.TrimSpace(r.Header.Get("x-goog-api-key")); key != "" {
+			return key
+		}
+	}
+	if scheme, key, ok := strings.Cut(r.Header.Get("Authorization"), " "); ok && strings.EqualFold(scheme, "Bearer") {
+		return strings.TrimSpace(key)
+	}
+	if p == protocol.Gemini {
+		return strings.TrimSpace(r.URL.Query().Get("key"))
+	}
+	return ""
+}
+
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	p, model, stream, list, ok := match(r)
+	status := 500
+	if list {
+		w.Header().Set("Cache-Control", "private, no-store")
+	}
+	fail := func(code int, message string) {
+		status = code
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_, _ = w.Write(protocol.FormatError(p, &protocol.APIError{Status: code, Message: message}))
+	}
+	if !ok {
+		fail(404, "API endpoint not found")
+		return
+	}
+	snapshot := h.store.Snapshot()
+	token := credential(r, p)
+	if len(token) > 512 || (!strings.HasPrefix(token, "sk-") && !strings.HasPrefix(token, "aigw_")) {
+		fail(401, "Invalid API key")
+		return
+	}
+	digest := config.Digest(token)
+	var key config.Key
+	for _, candidate := range snapshot.Keys {
+		if candidate.Enabled && !candidate.Deleted && candidate.Digest == digest {
+			key = candidate
+			break
+		}
+	}
+	if key.ID == "" {
+		fail(401, "Invalid API key")
+		return
+	}
+	start := time.Now()
+	if key.ExpiresAt != nil && !start.Before(*key.ExpiresAt) {
+		fail(401, "API key has expired")
+		return
+	}
+	quotaSlot := false
+	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if ip == "" {
+		ip = r.RemoteAddr
+	}
+	var usage protocol.Usage
+	known := false
+	defer func() {
+		if quotaSlot {
+			defer h.releaseQuotaSlot(key.ID)
+		}
+		if h.record == nil {
+			return
+		}
+		if err := h.record(Record{Time: start, IP: ip, KeyID: key.ID, KeyName: key.Name, Model: model, Protocol: string(p), Status: status, Input: usage.InputTokens, Output: usage.OutputTokens, Total: usage.TotalTokens, Known: known, Duration: time.Since(start)}); err != nil {
+			log.Printf("request meter: %v", err)
+		}
+	}()
+	allowed := make(map[string]bool, len(key.Models))
+	for _, id := range key.Models {
+		allowed[id] = true
+	}
+	if list {
+		status = 200
+		if !writeModels(w, p, snapshot, allowed, model) {
+			fail(404, "Model not found")
+		}
+		return
+	}
+	select {
+	case h.slots <- struct{}{}:
+		defer func() { <-h.slots }()
+	default:
+		fail(429, "Too many concurrent gateway requests")
+		return
+	}
+	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequest))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			fail(413, "Request exceeds the size limit")
+		} else {
+			fail(400, "Cannot read request")
+		}
+		return
+	}
+	info, err := protocol.InspectRequest(p, b)
+	if err != nil {
+		fail(400, err.Error())
+		return
+	}
+	if p != protocol.Gemini {
+		model, stream = info.Model, info.Stream
+	}
+	if len(model) > 128 {
+		model = ""
+		fail(400, "Model is missing or invalid")
+		return
+	}
+	var route config.Model
+	for _, candidate := range snapshot.Models {
+		if candidate.ID == model && candidate.Enabled && allowed[model] {
+			route = candidate
+			break
+		}
+	}
+	if route.ID == "" {
+		fail(403, "Model is unavailable for this API key")
+		return
+	}
+	if key.TokenLimit > 0 {
+		if h.usage == nil {
+			fail(503, "API key quota is temporarily unavailable")
+			return
+		}
+		if !h.acquireQuotaSlot(key.ID) {
+			fail(429, "Another request is using this API key quota")
+			return
+		}
+		quotaSlot = true
+		used, err := h.usage(key.ID)
+		if err != nil {
+			fail(503, "API key quota is temporarily unavailable")
+			return
+		}
+		if used >= key.TokenLimit {
+			fail(429, "API key token quota exhausted")
+			return
+		}
+	}
+	var c config.Channel
+	for _, candidate := range snapshot.Channels {
+		if candidate.ID == route.ChannelID {
+			c = candidate
+			break
+		}
+	}
+	upstream := map[string]protocol.Protocol{"chat": protocol.OpenAIChat, "responses": protocol.OpenAIResponses, "anthropic": protocol.AnthropicMessages, "gemini": protocol.Gemini}[c.Protocol]
+	if upstream == "" {
+		fail(502, "Upstream channel unavailable")
+		return
+	}
+	if len(route.Capabilities) > 0 {
+		capabilities := make(map[string]bool, len(route.Capabilities))
+		for _, cap := range route.Capabilities {
+			capabilities[cap] = true
+		}
+		required := append([]string{}, info.RequiredCapabilities...)
+		if stream {
+			required = append(required, "stream")
+		}
+		for _, cap := range required {
+			if !capabilities[cap] {
+				fail(400, "Model does not expose capability: "+cap)
+				return
+			}
+		}
+	}
+	b, err = protocol.ConvertRequest(p, upstream, b, protocol.RequestOptions{Model: route.UpstreamModel, Stream: &stream})
+	if err != nil {
+		fail(400, err.Error())
+		return
+	}
+	if stream && upstream == protocol.OpenAIChat && strings.Contains(c.BaseURL, "api.openai.com") {
+		b = enableChatUsage(b)
+	}
+	target, err := endpoint(c, route.UpstreamModel, stream)
+	if err != nil {
+		fail(502, "Invalid upstream endpoint")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Minute)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(b))
+	if err != nil {
+		fail(502, "Invalid upstream request")
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if stream {
+		req.Header.Set("Accept", "text/event-stream")
+	}
+	switch upstream {
+	case protocol.OpenAIChat, protocol.OpenAIResponses:
+		if c.APIKey != "" {
+			req.Header.Set("Authorization", "Bearer "+c.APIKey)
+		}
+	case protocol.AnthropicMessages:
+		if c.APIKey != "" {
+			req.Header.Set("x-api-key", c.APIKey)
+		}
+		version := "2023-06-01"
+		if p == upstream && r.Header.Get("anthropic-version") != "" {
+			version = r.Header.Get("anthropic-version")
+		}
+		req.Header.Set("anthropic-version", version)
+		if p == upstream && r.Header.Get("anthropic-beta") != "" {
+			req.Header.Set("anthropic-beta", r.Header.Get("anthropic-beta"))
+		}
+	case protocol.Gemini:
+		if c.APIKey != "" {
+			req.Header.Set("x-goog-api-key", c.APIKey)
+		}
+	}
+	resp, err := h.client(c.ProxyURL).Do(req)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			fail(504, "Upstream timed out")
+		} else {
+			fail(502, "Upstream connection failed")
+		}
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		code := resp.StatusCode
+		if code < 400 || code == http.StatusUnauthorized || code == http.StatusForbidden {
+			code = http.StatusBadGateway
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10))
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			fail(code, fmt.Sprintf("Upstream %s rejected the channel credential or access (HTTP %d)", c.Protocol, resp.StatusCode))
+			return
+		}
+		fail(code, fmt.Sprintf("Upstream %s returned HTTP %d", c.Protocol, resp.StatusCode))
+		return
+	}
+	if stream {
+		if !strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+			fail(502, "Upstream did not return an event stream")
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Accel-Buffering", "no")
+		status = resp.StatusCode
+		w.WriteHeader(status)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		usage, err = protocol.ConvertStream(upstream, p, resp.Body, w, model)
+		known = usage.TotalTokens > 0 || usage.InputTokens > 0 || usage.OutputTokens > 0
+		if err != nil {
+			if r.Context().Err() != nil {
+				status = 499
+			} else {
+				status = 502
+			}
+			log.Printf("stream ended early for model %s", route.ID)
+		}
+		return
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	if err != nil || len(raw) > maxResponse {
+		fail(502, "Upstream response exceeds the size limit or was interrupted")
+		return
+	}
+	converted, u, err := protocol.ConvertResponse(upstream, p, raw, model)
+	if err != nil {
+		fail(502, "Invalid or unsupported upstream response")
+		return
+	}
+	usage = u
+	known = usage.TotalTokens > 0 || usage.InputTokens > 0 || usage.OutputTokens > 0 || hasUsage(upstream, raw)
+	w.Header().Set("Content-Type", "application/json")
+	status = resp.StatusCode
+	w.WriteHeader(status)
+	_, _ = w.Write(converted)
+}
+
+func hasUsage(p protocol.Protocol, raw []byte) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil {
+		return false
+	}
+	name := "usage"
+	if p == protocol.Gemini {
+		name = "usageMetadata"
+	}
+	return len(fields[name]) > 2 && !bytes.Equal(fields[name], []byte("null"))
+}
+
+func enableChatUsage(b []byte) []byte {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(b, &fields) != nil {
+		return b
+	}
+	var options map[string]json.RawMessage
+	_ = json.Unmarshal(fields["stream_options"], &options)
+	if options == nil {
+		options = make(map[string]json.RawMessage)
+	}
+	options["include_usage"] = json.RawMessage("true")
+	fields["stream_options"], _ = json.Marshal(options)
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return b
+	}
+	return out
+}
+
+func endpoint(c config.Channel, model string, stream bool) (string, error) {
+	u, err := url.Parse(c.BaseURL)
+	if err != nil {
+		return "", err
+	}
+	base := strings.TrimRight(u.Path, "/")
+	join := func(version, suffix string) string {
+		if strings.HasSuffix(base, "/"+version) {
+			return base + suffix
+		}
+		return base + "/" + version + suffix
+	}
+	switch c.Protocol {
+	case "chat":
+		if !strings.HasSuffix(base, "/chat/completions") {
+			base = join("v1", "/chat/completions")
+		}
+	case "responses":
+		if !strings.HasSuffix(base, "/responses") {
+			base = join("v1", "/responses")
+		}
+	case "anthropic":
+		if !strings.HasSuffix(base, "/messages") {
+			base = join("v1", "/messages")
+		}
+	case "gemini":
+		model = strings.TrimPrefix(model, "models/")
+		if model == "" || strings.ContainsAny(model, "/:") {
+			return "", errors.New("invalid Gemini model ID")
+		}
+		action := ":generateContent"
+		if stream {
+			action = ":streamGenerateContent"
+			u.RawQuery = "alt=sse"
+		}
+		if strings.HasSuffix(base, "/v1") || strings.HasSuffix(base, "/v1beta") {
+			base += "/models/" + model + action
+		} else {
+			base = join("v1beta", "/models/"+model+action)
+		}
+	default:
+		return "", errors.New("unknown upstream protocol")
+	}
+	u.Path, u.RawPath = base, ""
+	return u.String(), nil
+}
+
+func writeModels(w http.ResponseWriter, p protocol.Protocol, s config.Data, allowed map[string]bool, modelID string) bool {
+	rows := []map[string]any{}
+	for _, m := range s.Models {
+		if !m.Enabled || !allowed[m.ID] || (modelID != "" && modelID != m.ID) {
+			continue
+		}
+		switch p {
+		case protocol.AnthropicMessages:
+			rows = append(rows, map[string]any{"id": m.ID, "type": "model", "display_name": m.ID, "created_at": "1970-01-01T00:00:00Z"})
+		case protocol.Gemini:
+			rows = append(rows, map[string]any{"name": "models/" + m.ID, "displayName": m.ID, "supportedGenerationMethods": []string{"generateContent", "streamGenerateContent"}})
+		default:
+			rows = append(rows, map[string]any{"id": m.ID, "object": "model", "owned_by": "aigateway", "created": 0})
+		}
+	}
+	if modelID != "" && len(rows) == 0 {
+		return false
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	enc := json.NewEncoder(w)
+	if modelID != "" {
+		_ = enc.Encode(rows[0])
+		return true
+	}
+
+	switch p {
+	case protocol.AnthropicMessages:
+		var first, last any
+		if len(rows) > 0 {
+			first = rows[0]["id"]
+			last = rows[len(rows)-1]["id"]
+		}
+		_ = enc.Encode(map[string]any{"data": rows, "has_more": false, "first_id": first, "last_id": last})
+	case protocol.Gemini:
+		_ = enc.Encode(map[string]any{"models": rows})
+	default:
+		_ = enc.Encode(map[string]any{"object": "list", "data": rows})
+	}
+	return true
+}
