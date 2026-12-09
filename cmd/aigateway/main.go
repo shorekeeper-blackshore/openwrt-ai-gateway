@@ -32,11 +32,29 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: aigateway serve|hash-password|set-password")
+		return errors.New("usage: aigateway serve|hash-password|set-password|issue-luci-ticket")
 	}
 	switch args[0] {
 	case "serve":
 		return serve(args[1:])
+	case "issue-luci-ticket":
+		if os.Geteuid() != 0 {
+			return errors.New("issue-luci-ticket must run as root")
+		}
+		fs := flag.NewFlagSet("issue-luci-ticket", flag.ContinueOnError)
+		dir := fs.String("dir", "/etc/aigateway/luci-tickets", "private LuCI ticket directory")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return errors.New("unexpected arguments")
+		}
+		ticket, err := admin.IssueLuCITicket(*dir)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprint(os.Stdout, ticket)
+		return err
 	case "hash-password", "set-password":
 		fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 		path := fs.String("file", "/etc/aigateway/admin.hash", "management password hash path")
@@ -64,7 +82,7 @@ func run(args []string) error {
 		}
 		return config.AtomicWrite(*path, []byte(hash+"\n"))
 	default:
-		return errors.New("usage: aigateway serve|hash-password|set-password")
+		return errors.New("usage: aigateway serve|hash-password|set-password|issue-luci-ticket")
 	}
 }
 

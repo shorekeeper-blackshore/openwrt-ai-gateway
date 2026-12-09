@@ -3,11 +3,11 @@
 import { stdin, popen } from 'fs';
 
 if (ARGV[0] == 'list') {
-	print('{"set_password":{"password":""}}\n');
+	print('{"set_password":{"password":""},"issue_admin_ticket":{}}\n');
 	exit(0);
 }
 
-if (ARGV[0] != 'call' || ARGV[1] != 'set_password')
+if (ARGV[0] != 'call' || (ARGV[1] != 'set_password' && ARGV[1] != 'issue_admin_ticket'))
 	exit(1);
 
 function reply(response) {
@@ -20,6 +20,22 @@ try {
 	request = json(stdin.read('all'));
 } catch (error) {
 	reply({ ok: false, error: 'invalid_request' });
+}
+
+if (ARGV[1] == 'issue_admin_ticket') {
+	const issuer = popen('/usr/bin/aigateway issue-luci-ticket', 'r');
+	if (!issuer)
+		reply({ ok: false, error: 'ticket_failed' });
+	const ticket = issuer.read('all');
+	const status = issuer.close();
+	if (status != 0 || length(ticket) != 43)
+		reply({ ok: false, error: 'ticket_failed' });
+	for (let i = 0; i < length(ticket); i++) {
+		const byte = ord(ticket, i);
+		if (!((byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 45 || byte == 95))
+			reply({ ok: false, error: 'ticket_failed' });
+	}
+	reply({ ok: true, ticket });
 }
 
 let password = request?.password;

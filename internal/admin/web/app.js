@@ -16,7 +16,7 @@ const pages = {
   settings: ['日志设置', '配置自动清理与近期日志保护策略']
 };
 const protocols = { chat:'OpenAI Chat', responses:'OpenAI Responses', anthropic:'Anthropic', gemini:'Gemini' };
-const state = { page:'dashboard', config:null, generation:0, period:'today', from:'', to:'', logKey:'', limit:50, cursors:[''], next:'' };
+const state = { page:'dashboard', config:null, generation:0, period:'today', from:'', to:'', logKey:'', limit:50, cursors:[''], next:'', routes:{ query:'', page:1, size:20 } };
 const num = n => Number(n || 0).toLocaleString('zh-CN');
 const tokenNum = n => {
   const value = Number(n || 0);
@@ -26,6 +26,7 @@ const tokenNum = n => {
   return unit ? `${(value / unit[0]).toFixed(value / unit[0] >= 100 ? 0 : 1).replace(/\.0$/,'')}${unit[1]}` : num(value);
 };
 const path = (collection,id) => `/${collection}/${encodeURIComponent(id)}`;
+const defaultPublicModelID = (channelID,upstreamModelID) => `${channelID}-${upstreamModelID}`.replace(/[^a-zA-Z0-9_.:-]+/g,'-').slice(0,128);
 async function api(endpoint, method='GET', body) {
   const options = { method, credentials:'same-origin', cache:'no-store', headers:{ Accept:'application/json' } };
   if (method !== 'GET') {
@@ -43,6 +44,7 @@ async function api(endpoint, method='GET', body) {
 function showLogin() {
   state.generation++;
   state.config = null;
+  state.routes = { query:'', page:1, size:20 };
   $('app').hidden = true;
   $('login').hidden = false;
   $('content').replaceChildren();
@@ -80,7 +82,11 @@ function table(headers, rows) {
   const t = el('table');
   const head = el('thead');
   const hr = el('tr');
-  headers.forEach(h => hr.append(el('th',h)));
+  headers.forEach(h => {
+    const th = el('th');
+    if (h instanceof Node) th.append(h); else th.textContent = h;
+    hr.append(th);
+  });
   head.append(hr);
   const body = el('tbody');
   rows.forEach(values => {
@@ -158,20 +164,20 @@ function discoverModels(channel) {
   search.placeholder = '搜索模型 ID 或名称…';
   search.setAttribute('aria-label','搜索发现的模型');
   search.addEventListener('input',renderEntries);
-  const selectAll = button('全选',() => {
-    const available = entries.filter(entry=>!entry.configured);
-    const checked = available.some(entry=>!entry.checkbox.checked);
-    available.forEach(entry=>{entry.checkbox.checked = checked;});
-    updateControls();
-  });
-  const retryScan = button('重新扫描',scan);
-  const importButton = button('导入所选',importModels,'primary');
-  const controls = actions(retryScan,selectAll,importButton);
-  dialog.replaceChildren(header,status,search,results,controls);
   let entries = [];
-  let importing = false;
+  let busy = false;
   const active = () => dialog.open && header.isConnected;
-  dialog.oncancel = event => { if (importing) event.preventDefault(); };
+  const setSelection = checked => {
+    if (busy) return;
+    entries.forEach(entry=>{entry.checkbox.checked = checked;});
+    updateControls();
+  };
+  const selectAll = button('全选',()=>setSelection(true));
+  const selectNone = button('全不选',()=>setSelection(false));
+  const retryScan = button('重新扫描',scan);
+  const save = button('保存勾选',saveSelection,'primary');
+  dialog.replaceChildren(header,status,search,actions(retryScan,selectAll,selectNone,save),results);
+  dialog.oncancel = event => { if (busy) event.preventDefault(); };
   dialog.showModal();
   return scan();
 
@@ -180,119 +186,132 @@ function discoverModels(channel) {
     status.className = error ? 'error' : 'muted';
   }
   function updateControls() {
-    const available = entries.filter(entry=>!entry.configured);
-    const selected = available.filter(entry=>entry.checkbox.checked);
-    close.disabled = importing;
-    selectAll.hidden = importButton.hidden = available.length === 0;
-    selectAll.disabled = importing;
-    selectAll.textContent = available.length && selected.length === available.length ? '取消全选' : '全选';
-    importButton.disabled = importing || selected.length === 0;
-    importButton.textContent = importing ? '正在导入…' : `导入所选（${selected.length}）`;
-    entries.forEach(entry=>{entry.checkbox.disabled = entry.alias.disabled = importing || entry.configured;});
+    const checked = entries.filter(entry=>entry.checkbox.checked).length;
+    close.disabled = busy;
+    selectAll.hidden = selectNone.hidden = save.hidden = entries.length === 0;
+    selectAll.disabled = busy || checked === entries.length;
+    selectNone.disabled = busy || checked === 0;
+    save.disabled = busy || !entries.some(entry=>entry.checkbox.checked !== Boolean(entry.routeIDs.length));
+    entries.forEach(entry=>{
+      entry.checkbox.disabled = busy;
+      entry.alias.disabled = busy;
+    });
   }
   async function scan() {
+    if (busy) return;
+    busy = true;
     retryScan.hidden = true;
     updateControls();
     setStatus('正在扫描上游模型…');
     try {
-      const result = await api(endpoint+'/scan');
+      const [result, config] = await Promise.all([api(endpoint+'/scan'),api('/config')]);
       if (!active()) return;
+      const routes = new Map();
+      for (const route of config.models || []) {
+        if (route.channel_id !== channel.id) continue;
+        const id = channel.protocol === 'gemini' ? route.upstream_model.replace(/^models\//,'') : route.upstream_model;
+        if (!routes.has(id)) routes.set(id,[]);
+        routes.get(id).push(route.id);
+      }
       entries = (result.models || []).map(model=>{
+        const routeIDs = routes.get(model.id) || [];
         const checkbox = el('input');
         checkbox.type = 'checkbox';
+        checkbox.checked = routeIDs.length > 0;
         checkbox.setAttribute('aria-label',`选择 ${model.id}`);
         checkbox.addEventListener('change',updateControls);
-        const alias = el('input');
-        alias.value = model.id.replace(/[^a-zA-Z0-9_.:-]+/g,'-').slice(0,128);
+        const alias = el('textarea',null,'discovery-alias');
+        alias.value = defaultPublicModelID(channel.id,model.id);
+        alias.rows = 3;
         alias.maxLength = 128;
         alias.setAttribute('aria-label',`${model.id} 的公开模型 ID`);
-        const outcome = el('span','—');
-        return { model,checkbox,alias,outcome,configured:false };
+        alias.addEventListener('keydown',event=>{ if (event.key === 'Enter') event.preventDefault(); });
+        alias.addEventListener('input',()=>{ alias.value = alias.value.replace(/[\r\n]/g,''); });
+        return {model,checkbox,alias,routeIDs};
       });
-      if (entries.length === 0) {
+      renderEntries();
+      if (entries.length) setStatus('勾选要保留或新增的模型。取消勾选的已有路由将在保存时删除。');
+      else {
         setStatus('上游未返回可发现的模型。');
         retryScan.hidden = false;
-        return;
       }
-      renderEntries();
-      setStatus(`发现 ${entries.length} 个模型。勾选需要导入的模型，并确认公开模型 ID。`);
-      updateControls();
     } catch (error) {
       if (!active()) return;
       setStatus(`扫描失败：${error.message}`,true);
       retryScan.hidden = false;
+    } finally {
+      busy = false;
+      if (active()) updateControls();
     }
   }
-  async function importModels() {
-    const selected = entries.filter(entry=>entry.checkbox.checked && !entry.configured);
-    if (!active() || importing || !selected.length) return;
-    const models = selected.map(({model,alias})=>({upstream_model:model.id,id:alias.value.trim()}));
+  async function saveSelection() {
+    if (!active() || save.disabled) return;
+    const additions = entries.filter(entry=>entry.checkbox.checked && !entry.routeIDs.length);
+    const removals = entries.filter(entry=>!entry.checkbox.checked && entry.routeIDs.length);
+    const models = additions.map(({model,alias})=>({upstream_model:model.id,id:alias.value.trim()}));
     const invalidIndex = models.findIndex(model=>!/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(model.id));
     if (invalidIndex !== -1) {
-      setStatus('公开模型 ID 须以字母或数字开头，最多 128 个字符，可使用字母、数字、下划线、点、冒号和连字符。',true);
-      selected[invalidIndex].alias.focus();
+      setStatus(`公开模型 ID 无效：${models[invalidIndex].upstream_model}。请以字母或数字开头，并只使用字母、数字、下划线、点、冒号或连字符。`,true);
+      if (additions[invalidIndex].alias.isConnected) additions[invalidIndex].alias.focus();
       return;
     }
-    importing = true;
+    const delete_ids = removals.flatMap(entry=>entry.routeIDs);
+    if (delete_ids.length && !confirm(`确定删除 ${num(delete_ids.length)} 条未勾选的模型路由？这些路由也会从下游密钥的模型白名单中移除。`)) return;
+    busy = true;
     updateControls();
-    setStatus(`正在导入 ${models.length} 个模型…`);
+    setStatus('正在保存勾选…');
     try {
-      const {inserted,skipped} = await api(endpoint+'/import','POST',{models});
+      await api(endpoint+'/import','POST',{models,delete_ids});
+      additions.forEach((entry,index)=>{entry.routeIDs = [models[index].id];});
+      removals.forEach(entry=>{entry.routeIDs = [];});
       if (!active()) return;
-      const summary = `已导入 ${inserted} 个模型，跳过 ${skipped} 个。`;
-      if (!skipped) {
-        selected.forEach(entry=>markConfigured(entry,'已导入'));
-        setStatus(summary);
-        return;
-      }
-      try {
-        const config = await api('/config');
-        if (!active()) return;
-        const configured = config.models || [];
-        const upstreamID = id => channel.protocol === 'gemini' ? id.replace(/^models\//,'') : id;
-        const routes = new Map(configured.filter(model=>model.channel_id === channel.id).map(model=>[upstreamID(model.upstream_model),model.id]));
-        const publicIDs = new Set(configured.map(model=>model.id));
-        selected.forEach((entry,index)=>{
-          const {upstream_model,id} = models[index];
-          const existingID = routes.get(upstreamID(upstream_model));
-          if (existingID) markConfigured(entry,`已配置：${existingID}`);
-          else {
-            entry.outcome.textContent = publicIDs.has(id) ? '公开模型 ID 已占用，可修改后重试' : '未找到导入后的路由';
-            entry.outcome.className = 'error';
-          }
-        });
-        setStatus(summary,selected.some(entry=>!entry.configured));
-      } catch (error) {
-        if (active()) setStatus(`${summary}无法核对模型路由：${error.message}`,true);
-      }
+      renderEntries();
+      setStatus('勾选已保存。');
     } catch (error) {
-      if (active()) setStatus(`导入请求失败：${error.message}`,true);
+      if (active()) setStatus(`保存失败：${error.message}`,true);
     } finally {
-      importing = false;
+      busy = false;
       if (active()) updateControls();
     }
   }
   function renderEntries() {
     const query = search.value.trim().toLocaleLowerCase();
-    const visible = entries.filter(({model}) => `${model.id} ${model.name || ''}`.toLocaleLowerCase().includes(query));
-    results.replaceChildren(visible.length ? table(['选择','上游模型 ID','名称','公开模型 ID','导入结果'],visible.map(({model,checkbox,alias,outcome})=>[checkbox,model.id,model.name || '—',alias,outcome])) : el('p','没有匹配的模型。','empty'));
-  }
-  function markConfigured(entry,text) {
-    entry.configured = true;
-    entry.checkbox.checked = false;
-    entry.outcome.textContent = text;
-    entry.outcome.className = '';
+    const visible = entries.filter(({model,alias,routeIDs})=>
+      `${model.id} ${model.name || ''} ${routeIDs.length ? routeIDs.join(' ') : alias.value}`.toLocaleLowerCase().includes(query));
+    const wrapped = text => {
+      const value = el('span',text,'discovery-text');
+      value.title = text;
+      return value;
+    };
+    results.replaceChildren(visible.length ? table(['选择','上游模型 ID','名称','公开模型 ID'],visible.map(({model,checkbox,alias,routeIDs})=>[
+      checkbox,wrapped(model.id),wrapped(model.name || '—'),routeIDs.length ? wrapped(routeIDs.join('、')) : alias
+    ])) : el('p','没有匹配的模型。','empty'));
   }
 }
 function routeEditor(row) {
   const r = row || {};
   editor(row ? '编辑模型路由' : '新增模型路由',[
-    field('id','公开模型 ID',r.id,{required:true,readOnly:!!row}),
+    field('id','公开模型 ID',r.id,{required:true,readOnly:!!row,help:row ? '' : '默认按“上游渠道-上游模型”生成，可自行修改。'}),
     field('channel_id','上游渠道',r.channel_id,{options:[['','请选择'],...state.config.channels.map(c=>[c.id,c.name || c.id])],required:true}),
     field('upstream_model','上游模型',r.upstream_model,{required:true}),
     field('capabilities','能力列表',(r.capabilities || []).join('\n'),{textarea:true,help:'每行一个能力，可留空'}),
     field('enabled','启用',r.enabled ?? true,{type:'checkbox'})
   ],async () => api(path('models',value('id').trim()),'PUT',{channel_id:value('channel_id'),upstream_model:value('upstream_model'),capabilities:listValue('capabilities'),enabled:value('enabled')}));
+  if (!row) {
+    const id = $('editor-form').elements.namedItem('id');
+    const channel = $('editor-form').elements.namedItem('channel_id');
+    const upstream = $('editor-form').elements.namedItem('upstream_model');
+    let previous = '';
+    const refreshDefault = () => {
+      const channelID = channel.value;
+      const modelID = upstream.value.trim();
+      const next = channelID && modelID ? defaultPublicModelID(channelID,modelID) : '';
+      if (!id.value || id.value === previous) id.value = next;
+      previous = next;
+    };
+    channel.addEventListener('change',refreshDefault);
+    upstream.addEventListener('input',refreshDefault);
+  }
 }
 function localDateTime(dateString) {
   if (!dateString) return '';
@@ -305,6 +324,20 @@ function keyEditor(row) {
   const r = row || {};
   const choices = el('div',null,'field');
   choices.append(el('label','允许访问的模型'));
+  const search = el('input'); search.type = 'search'; search.placeholder = '搜索公开模型、上游渠道或上游模型…'; search.setAttribute('aria-label','搜索允许访问的模型');
+  const clearModels = button('清空模型授权',()=>{
+    allModels.checked = false;
+    modelChoices.forEach(({check})=>{check.checked = false;});
+    syncAllModels();
+  });
+  const modelFilters = el('div',null,'filters');
+  modelFilters.append(search,clearModels);
+  choices.append(modelFilters);
+  const allModelsWrap = el('label',null,'model-choice');
+  const allModels = el('input'); allModels.type = 'checkbox'; allModels.name = 'all-models'; allModels.checked = Boolean(r.all_models);
+  allModelsWrap.append(allModels,el('span','允许访问所有模型'));
+  choices.append(allModelsWrap);
+  const modelChoices = [];
   const models = new Map(state.config.models.map(m=>[m.id,m]));
   (r.models || []).forEach(id=>{if(!models.has(id))models.set(id,{id,channel_id:''});});
   const channelName = id => state.config.channels.find(channel=>channel.id===id)?.name || id || '未知渠道';
@@ -314,8 +347,14 @@ function keyEditor(row) {
     const info = el('span',null,'model-choice-info');
     info.append(el('strong',id),el('small',`上游渠道：${channelName(model.channel_id)}`));
     label.append(check,info); choices.append(label);
+    modelChoices.push({label,check,haystack:`${id} ${model.upstream_model || ''} ${channelName(model.channel_id)}`.toLocaleLowerCase()});
   });
-  choices.append(el('small','请勾选此密钥可以访问的模型；模型白名单为空时不会开放任何模型。'));
+  const filterModels = () => modelChoices.forEach(item=>{ item.label.hidden = !item.haystack.includes(search.value.trim().toLocaleLowerCase()); });
+  const syncAllModels = () => modelChoices.forEach(item=>{ item.check.disabled = allModels.checked; });
+  search.addEventListener('input',filterModels);
+  allModels.addEventListener('change',syncAllModels);
+  syncAllModels();
+  choices.append(el('small','勾选“允许访问所有模型”后，此密钥可访问当前及之后添加的所有模型；未勾选时仅允许所选模型，空白列表不开放模型。'));
   editor(row ? '编辑下游密钥' : '新增下游密钥',[
     field('name','名称',r.name,{required:true}),
     field('expires_at','到期时间',localDateTime(r.expires_at),{type:'datetime-local',help:'按浏览器本地时间设置，留空表示长期有效。'}),
@@ -327,7 +366,7 @@ function keyEditor(row) {
     const limit = Number(value('token_limit') || 0);
     if (!Number.isSafeInteger(limit) || limit < 0) throw new Error('累计 Token 上限须为非负整数。');
     const result = await api(row ? path('keys',r.id) : '/keys',row ? 'PUT' : 'POST',{
-      name:value('name'),models,enabled:value('enabled'),
+      name:value('name'),models,all_models:$('editor-form').elements.namedItem('all-models').checked,enabled:value('enabled'),
       expires_at:expires ? new Date(expires).toISOString() : null,
       token_limit:limit
     });
@@ -344,18 +383,136 @@ function showSecret(secret) {
   editor('下游密钥', [box], null);
   $('editor-form').querySelector('button[type=submit]').hidden = true;
 }
+function modelWhitelistSummary(key) {
+  if (key.all_models) return '所有模型';
+  const whitelist = (key.models || []).join(', ') || '—';
+  const characters = Array.from(whitelist);
+  const limit = 40;
+  const suffix = '......';
+  return characters.length > limit
+    ? characters.slice(0, limit - suffix.length).join('') + suffix
+    : whitelist;
+}
 function listPage(page) {
   const c = state.config;
   if (page === 'channels') {
     const box = panel('渠道列表',button('新增渠道',()=>channelEditor(),'primary'));
     box.append(table(['ID','名称','协议','上游地址','密钥','操作'],c.channels.map(r=>[r.id,r.name,protocols[r.protocol] || r.protocol,r.base_url,r.api_key_set ? '已设置' : '未设置',actions(button('发现模型',()=>discoverModels(r)),button('编辑',()=>channelEditor(r)),button('删除',()=>remove('channels',r.id,r.name),'danger'))]))); return box;
   }
-  if (page === 'routes') {
-    const box = panel('模型列表',button('新增模型',()=>routeEditor(),'primary'));
-    box.append(table(['公开模型','上游渠道','上游模型','能力','状态','操作'],c.models.map(r=>[r.id,c.channels.find(x=>x.id===r.channel_id)?.name || r.channel_id,r.upstream_model,(r.capabilities || []).join(', '),enabled(r.enabled),actions(button('编辑',()=>routeEditor(r)),button('删除',()=>remove('models',r.id,r.id),'danger'))]))); return box;
-  }
+  if (page === 'routes') return routesPage(c);
   const box = panel('密钥列表',button('新增密钥',()=>keyEditor(),'primary'));
-  box.append(table(['ID','名称','模型白名单','到期时间','累计 Token 上限','状态','操作'],c.keys.map(r=>[r.id,r.name,(r.models || []).join(', ') || '—',r.expires_at ? new Date(r.expires_at).toLocaleString('zh-CN') : '不限',r.token_limit ? tokenNum(r.token_limit) : '不限',r.expires_at && Date.parse(r.expires_at)<=Date.now() && r.enabled ? el('span','已到期','pill') : enabled(r.enabled),actions(button('编辑',()=>keyEditor(r)),button('轮换',async()=>{if (!confirm('确定轮换密钥？原密钥将失效。')) return; const result=await api(path('keys',r.id)+'/rotate','POST'); await navigate('keys'); if(result.key) showSecret(result.key);}),button('停用',()=>remove('keys',r.id,r.name),'danger'))]))); return box;
+  box.append(table(['ID','名称','模型白名单','到期时间','累计 Token 上限','状态','操作'],c.keys.map(r=>[r.id,r.name,modelWhitelistSummary(r),r.expires_at ? new Date(r.expires_at).toLocaleString('zh-CN') : '不限',r.token_limit ? tokenNum(r.token_limit) : '不限',r.expires_at && Date.parse(r.expires_at)<=Date.now() && r.enabled ? el('span','已到期','pill') : enabled(r.enabled),actions(button('编辑',()=>keyEditor(r)),button('轮换',async()=>{if (!confirm('确定轮换密钥？原密钥将失效。')) return; const result=await api(path('keys',r.id)+'/rotate','POST'); await navigate('keys'); if(result.key) showSecret(result.key);}),button('停用',()=>remove('keys',r.id,r.name),'danger'))]))); return box;
+}
+function routesPage({channels,models}) {
+  const view = state.routes;
+  const selected = new Set();
+  let deleting = false;
+  const add = button('新增模型',()=>routeEditor(),'primary');
+  const batch = button('批量删除',deleteSelected,'danger');
+  const clear = button('取消所有勾选',()=>{ selected.clear(); syncSelection(); });
+  const selectionStatus = el('span',null,'muted');
+  selectionStatus.setAttribute('role','status');
+  const box = panel('模型列表',actions(selectionStatus,clear,batch,add));
+  const search = el('input',null,'route-search');
+  search.type = 'search';
+  search.placeholder = '搜索公开模型、上游渠道或上游模型…';
+  search.setAttribute('aria-label','搜索模型路由');
+  search.value = view.query;
+
+  const channelNames = new Map(channels.map(c=>[c.id,c.name]));
+  let entries = models.map(route=>{
+    const name = channelNames.get(route.channel_id) || route.channel_id;
+    const haystack = `${route.id} ${route.channel_id} ${name} ${route.upstream_model}`.toLocaleLowerCase();
+    return {route,name,haystack};
+  });
+  const tableWrap = el('div');
+  const pagination = el('div',null,'pagination');
+  const summary = el('span',null,'muted');
+  summary.setAttribute('role','status');
+  const size = select([20,50,100].map(n=>[String(n),`${n} 条/页`]),String(view.size));
+  size.setAttribute('aria-label','模型路由每页条数');
+  const prev = button('上一页',()=>{ if (!prev.disabled) { view.page--; render(); } });
+  const next = button('下一页',()=>{ if (!next.disabled) { view.page++; render(); } });
+  pagination.append(summary,size,prev,next);
+  box.append(search,tableWrap,pagination);
+  let matches = [];
+  let pageChecks = [];
+  const selectAll = el('input');
+  selectAll.type = 'checkbox';
+  selectAll.addEventListener('change',()=>{
+    for (const {route:{id}} of matches) {
+      if (selectAll.checked) selected.add(id); else selected.delete(id);
+    }
+    syncSelection();
+  });
+
+  function syncSelection() {
+    for (const {id,input} of pageChecks) {
+      input.disabled = deleting;
+      input.checked = selected.has(id);
+    }
+    const checked = matches.reduce((count,{route})=>count + Number(selected.has(route.id)),0);
+    selectAll.checked = checked > 0 && checked === matches.length;
+    selectAll.indeterminate = checked > 0 && checked < matches.length;
+    selectAll.disabled = deleting || matches.length === 0;
+    batch.disabled = clear.disabled = deleting || selected.size === 0;
+    add.disabled = deleting;
+    selectionStatus.textContent = `已勾选 ${num(selected.size)} 条（可跨页）`;
+    batch.textContent = deleting ? '正在删除…' : '批量删除';
+  }
+
+  async function deleteSelected() {
+    if (deleting || !selected.size) return;
+    const ids = [...selected];
+    if (!confirm(`确定删除已勾选的 ${num(ids.length)} 条模型路由？它们也会从下游密钥的模型白名单中移除。`)) return;
+    deleting = true;
+    render();
+    try {
+      await api('/models','DELETE',{ids});
+      entries = entries.filter(({route})=>!selected.has(route.id));
+      selected.clear();
+      if (box.isConnected) notice(`已删除 ${num(ids.length)} 条模型路由`);
+    } catch (error) {
+      if (box.isConnected) notice(`批量删除失败：${error.message}`,true);
+    } finally {
+      deleting = false;
+      if (box.isConnected) render();
+    }
+  }
+
+  function render() {
+    const query = view.query.trim().toLocaleLowerCase();
+    matches = query ? entries.filter(entry=>entry.haystack.includes(query)) : entries;
+    selectAll.title = query ? '全选符合搜索条件的模型路由（跨页）' : '全选所有模型路由（跨页）';
+    selectAll.setAttribute('aria-label',selectAll.title);
+    const pages = Math.ceil(matches.length / view.size);
+    view.page = Math.max(1,Math.min(view.page,pages));
+    const start = (view.page - 1) * view.size;
+    pageChecks = [];
+    const rows = matches.slice(start,start + view.size).map(({route:r,name})=>{
+      const input = el('input');
+      input.type = 'checkbox';
+      input.setAttribute('aria-label',`选择模型路由 ${r.id}`);
+      input.addEventListener('change',()=>{
+        if (input.checked) selected.add(r.id); else selected.delete(r.id);
+        syncSelection();
+      });
+      pageChecks.push({id:r.id,input});
+      const edit = button('编辑',()=>routeEditor(r));
+      const del = button('删除',()=>remove('models',r.id,r.id),'danger');
+      edit.disabled = del.disabled = deleting;
+      return [input,r.id,name,r.upstream_model,(r.capabilities || []).join(', '),enabled(r.enabled),actions(edit,del)];
+    });
+    tableWrap.replaceChildren(table([selectAll,'公开模型','上游渠道','上游模型','能力','状态','操作'],rows));
+    syncSelection();
+    summary.textContent = pages ? `共 ${num(matches.length)} 条 · 第 ${view.page} / ${pages} 页` : '共 0 条';
+    prev.disabled = view.page <= 1;
+    next.disabled = view.page >= pages;
+  }
+  search.addEventListener('input',()=>{ view.query = search.value; view.page = 1; render(); });
+  size.addEventListener('change',()=>{ view.size = Number(size.value); view.page = 1; render(); });
+  render();
+  return box;
 }
 function metric(label,value,formatter=num) { const card=el('div',null,'metric'); card.append(el('span',label,'muted'),el('strong',formatter(value))); return card; }
 function usageTable(rows) { return table(['密钥名称','密钥 ID','请求','输入 Token','输出 Token','合计 Token','用量未知请求'],rows.map(r=>[r.key_name,r.key_id,num(r.requests),tokenNum(r.input_tokens),tokenNum(r.output_tokens),tokenNum(r.total_tokens),num(r.unknown_requests)])); }
@@ -425,4 +582,14 @@ $('refresh').addEventListener('click',()=>navigate(state.page));
 $('close-editor').addEventListener('click',()=>$('editor').close()); $('cancel-editor').addEventListener('click',()=>$('editor').close());
 $('editor').addEventListener('close',()=>{$('editor-fields').replaceChildren();$('editor-form').querySelector('button[type=submit]').hidden=false;saveEditor=null;});
 $('editor-form').addEventListener('submit',async e=>{e.preventDefault();if(!saveEditor)return;const b=e.currentTarget.querySelector('button[type=submit]');b.disabled=true;try{const result=await saveEditor();$('editor').close();await navigate(state.page);notice('操作成功');if(result?.secret)showSecret(result.secret);}catch(e){$('editor-error').textContent=e.message;}finally{b.disabled=false;}});
-api('/config').then(showApp).catch(e=>{showLogin(); if(!/401|登录|认证|未授权/.test(e.message)) $('login-error').textContent=e.message;});
+(async()=>{
+  const hash=new URLSearchParams(location.hash.slice(1));
+  const ticket=hash.get('luci_ticket');
+  if(ticket){
+    history.replaceState(null,'',location.pathname+location.search);
+    try{await api('/luci-login','POST',{ticket});showApp();return;}
+    catch(e){showLogin();$('login-error').textContent='LuCI 会话认证失败或授权已过期，请从 LuCI 页面重新点击打开。';return;}
+  }
+  try{await api('/config');showApp();}
+  catch(e){showLogin();if(!/401|登录|认证|未授权/.test(e.message))$('login-error').textContent=e.message;}
+})();

@@ -227,6 +227,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for _, id := range key.Models {
 		allowed[id] = true
 	}
+	if key.AllModels {
+		for _, route := range snapshot.Models {
+			allowed[route.ID] = true
+		}
+	}
 	if list {
 		status = 200
 		if !writeModels(w, p, snapshot, allowed, model) {

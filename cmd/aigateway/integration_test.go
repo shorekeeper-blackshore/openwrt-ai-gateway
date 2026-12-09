@@ -77,8 +77,11 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 		return raw
 	}
 	call("GET", "/api/admin/config", nil, 401)
-	if body := call("GET", "/", nil, 200); !bytes.Contains(body, []byte(`id="login"`)) {
-		t.Fatal("dashboard missing")
+	if body := call("GET", "/", nil, 200); !bytes.Contains(body, []byte(`id="login"`)) || !bytes.Contains(body, []byte(`/favicon.svg`)) {
+		t.Fatal("dashboard or favicon link missing")
+	}
+	if body := call("GET", "/favicon.svg", nil, 200); !bytes.Contains(body, []byte("<svg")) {
+		t.Fatal("favicon missing")
 	}
 	call("POST", "/api/admin/login", map[string]string{"password": "test-only-password"}, 200)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -91,7 +94,7 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 	}))
 	defer upstream.Close()
 	call("PUT", "/api/admin/channels/local", config.Channel{Name: "Mock", Protocol: "chat", BaseURL: upstream.URL, APIKey: "mock-secret"}, 200)
-	call("PUT", "/api/admin/models/demo", config.Model{ChannelID: "local", UpstreamModel: "internal", Enabled: true, ReasoningEffort: "high"}, 200)
+	call("PUT", "/api/admin/models/demo", config.Model{ChannelID: "local", UpstreamModel: "internal", Enabled: true}, 200)
 	raw := call("POST", "/api/admin/keys", map[string]any{"name": "Example", "enabled": true, "models": []string{"demo"}}, 201)
 	var key map[string]string
 	if err = json.Unmarshal(raw, &key); err != nil || !strings.HasPrefix(key["key"], "sk-") {
@@ -150,6 +153,41 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 	settings["expires_at"] = nil
 	call("PUT", keyPath, settings, 200)
 	checkInference(200)
+	for _, id := range []string{"batch-a", "batch-b"} {
+		call("PUT", "/api/admin/models/"+id, config.Model{ChannelID: "local", UpstreamModel: id, Enabled: true}, 200)
+	}
+	settings["models"] = []string{"demo", "batch-a", "batch-b"}
+	call("PUT", keyPath, settings, 200)
+	call("DELETE", "/api/admin/models", map[string][]string{"ids": {}}, 400)
+	call("DELETE", "/api/admin/models", map[string][]string{"ids": {"batch-a", "missing"}}, 400)
+	if data := store.Snapshot(); len(data.Models) != 3 || len(data.Keys[0].Models) != 3 {
+		t.Fatalf("invalid batch changed the configuration: models=%d, whitelist=%v", len(data.Models), data.Keys[0].Models)
+	}
+	call("DELETE", "/api/admin/models", map[string][]string{"ids": {"batch-a", "batch-b", "batch-a"}}, 200)
+	if data := store.Snapshot(); len(data.Models) != 1 || data.Models[0].ID != "demo" || len(data.Keys[0].Models) != 1 || data.Keys[0].Models[0] != "demo" {
+		t.Fatalf("batch did not preserve the unrelated route and whitelist entry: models=%d, whitelist=%v", len(data.Models), data.Keys[0].Models)
+	}
+	checkInference(200)
+	call("PUT", "/api/admin/channels/other", config.Channel{Name: "Other", Protocol: "chat", BaseURL: upstream.URL}, 200)
+	call("PUT", "/api/admin/models/other-model", config.Model{ChannelID: "other", UpstreamModel: "other", Enabled: true}, 200)
+	selection := map[string]any{
+		"models":     []map[string]string{{"id": "new-model", "upstream_model": "new-upstream"}},
+		"delete_ids": []string{"demo", "other-model"},
+	}
+	importPath := "/api/admin/channels/local/import"
+	call("POST", importPath, selection, 400)
+	if data := store.Snapshot(); len(data.Models) != 2 || data.Models[0].ID != "demo" || len(data.Keys[0].Models) != 1 {
+		t.Fatalf("invalid discovery selection changed the configuration: models=%v, whitelist=%v", data.Models, data.Keys[0].Models)
+	}
+	selection["delete_ids"] = []string{"demo"}
+	call("POST", importPath, selection, 200)
+	if data := store.Snapshot(); len(data.Models) != 2 || data.Models[0].ID != "other-model" || data.Models[1].ID != "new-model" || len(data.Keys[0].Models) != 0 {
+		t.Fatalf("discovery selection did not apply correctly: models=%v, whitelist=%v", data.Models, data.Keys[0].Models)
+	}
+	call("POST", importPath, map[string]any{"models": []any{}, "delete_ids": []string{"new-model"}}, 200)
+	if data := store.Snapshot(); len(data.Models) != 1 || data.Models[0].ID != "other-model" {
+		t.Fatalf("discovery deletion did not preserve the other channel: %v", data.Models)
+	}
 	setPassword("test-password-rotated")
 	call("GET", "/api/admin/config", nil, 401)
 }

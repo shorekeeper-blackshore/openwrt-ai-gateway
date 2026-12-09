@@ -21,28 +21,20 @@ func (s *Server) storeResult(w http.ResponseWriter, e error) {
 func (s *Server) model(w http.ResponseWriter, r *http.Request, p string) {
 	id := strings.TrimPrefix(p, "/models/")
 	if id == p {
-		s.fail(w, 404, "not found")
+		if r.Method != http.MethodDelete {
+			s.fail(w, 404, "not found")
+			return
+		}
+		var v struct {
+			IDs []string `json:"ids"`
+		}
+		if decode(w, r, &v) {
+			s.storeResult(w, s.deleteModels(v.IDs))
+		}
 		return
 	}
-	if r.Method == "DELETE" {
-		e := s.store.Update(func(d *config.Data) error {
-			for i, m := range d.Models {
-				if m.ID == id {
-					for j := range d.Keys {
-						for _, x := range d.Keys[j].Models {
-							if x == id {
-								d.Keys[j].Models = removeString(d.Keys[j].Models, id)
-								break
-							}
-						}
-					}
-					d.Models = append(d.Models[:i], d.Models[i+1:]...)
-					return nil
-				}
-			}
-			return errors.New("not found")
-		})
-		s.storeResult(w, e)
+	if r.Method == http.MethodDelete {
+		s.storeResult(w, s.deleteModels([]string{id}))
 		return
 	}
 	if r.Method != "PUT" {
@@ -67,9 +59,45 @@ func (s *Server) model(w http.ResponseWriter, r *http.Request, p string) {
 	s.storeResult(w, e)
 }
 
+func (s *Server) deleteModels(ids []string) error {
+	if len(ids) == 0 {
+		return errors.New("no model IDs provided")
+	}
+	return s.store.Update(func(d *config.Data) error { return removeModelRoutes(d, ids, "") })
+}
+
+func removeModelRoutes(d *config.Data, ids []string, channelID string) error {
+	selected := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		selected[id] = true
+	}
+	kept := d.Models[:0]
+	for _, model := range d.Models {
+		if !selected[model.ID] || (channelID != "" && model.ChannelID != channelID) {
+			kept = append(kept, model)
+		}
+	}
+	if len(d.Models)-len(kept) != len(selected) {
+		return errors.New("not found")
+	}
+	d.Models = kept
+	for i := range d.Keys {
+		models := d.Keys[i].Models
+		keptIDs := models[:0]
+		for _, id := range models {
+			if !selected[id] {
+				keptIDs = append(keptIDs, id)
+			}
+		}
+		d.Keys[i].Models = keptIDs
+	}
+	return nil
+}
+
 type keyInput struct {
 	Name       string     `json:"name"`
 	Models     []string   `json:"models"`
+	AllModels  bool       `json:"all_models"`
 	Enabled    bool       `json:"enabled"`
 	ExpiresAt  *time.Time `json:"expires_at"`
 	TokenLimit int64      `json:"token_limit"`
@@ -97,7 +125,7 @@ func (s *Server) key(w http.ResponseWriter, r *http.Request, p string) {
 			return
 		}
 		token = "sk-" + token
-		k := config.Key{ID: id, Name: v.Name, Models: v.Models, Enabled: v.Enabled, Digest: config.Digest(token), ExpiresAt: v.ExpiresAt, TokenLimit: v.TokenLimit}
+		k := config.Key{ID: id, Name: v.Name, Models: v.Models, AllModels: v.AllModels, Enabled: v.Enabled, Digest: config.Digest(token), ExpiresAt: v.ExpiresAt, TokenLimit: v.TokenLimit}
 		e = s.store.Update(func(d *config.Data) error { d.Keys = append(d.Keys, k); return nil })
 		if e != nil {
 			s.fail(w, 400, e.Error())
@@ -162,6 +190,7 @@ func (s *Server) key(w http.ResponseWriter, r *http.Request, p string) {
 			if d.Keys[i].ID == id && !d.Keys[i].Deleted {
 				d.Keys[i].Name = v.Name
 				d.Keys[i].Models = v.Models
+				d.Keys[i].AllModels = v.AllModels
 				d.Keys[i].Enabled = v.Enabled
 				d.Keys[i].ExpiresAt = v.ExpiresAt
 				d.Keys[i].TokenLimit = v.TokenLimit

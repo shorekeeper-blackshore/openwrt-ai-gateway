@@ -4,7 +4,7 @@
 		"read": { "uci": ["aigateway"] },
 		"write": {
 			"uci": ["aigateway"],
-			"ubus": { "aigateway": ["set_password"] }
+			"ubus": { "aigateway": ["set_password", "issue_admin_ticket"] }
 		}
 	}
 }

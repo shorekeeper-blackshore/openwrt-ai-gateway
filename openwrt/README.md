@@ -2,6 +2,10 @@
 
 The IPK contains the gateway binary, a procd service, and the LuCI configuration page at **Services → AI Gateway**. It targets OpenWrt releases and derivatives that use `opkg` and provide LuCI and ucode (for example, OpenWrt 24.10).
 
+## Download
+
+Download the IPK for your device architecture from [GitHub Releases](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases).
+
 ## Build locally
 
 Use Python 3 and the Go toolchain required by the project. Obtain the package architecture from `opkg print-architecture` on the target device and supply it to the builder.

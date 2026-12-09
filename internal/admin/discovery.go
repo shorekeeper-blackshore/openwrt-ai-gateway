@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -70,6 +71,7 @@ func (s *Server) importChannelModels(w http.ResponseWriter, r *http.Request, id 
 			ID            string `json:"id"`
 			UpstreamModel string `json:"upstream_model"`
 		} `json:"models"`
+		DeleteIDs []string `json:"delete_ids"`
 	}
 	if !decode(w, r, &in) {
 		return
@@ -95,6 +97,9 @@ func (s *Server) importChannelModels(w http.ResponseWriter, r *http.Request, id 
 		for _, row := range in.Models {
 			upstreamID := discoveryUpstreamID(channel.Protocol, row.UpstreamModel)
 			if ids[row.ID] || upstreamModels[upstreamID] {
+				if in.DeleteIDs != nil {
+					return fmt.Errorf("模型 ID 已存在或上游模型已配置：%s / %s", row.ID, row.UpstreamModel)
+				}
 				skipped++
 				continue
 			}
@@ -107,6 +112,9 @@ func (s *Server) importChannelModels(w http.ResponseWriter, r *http.Request, id 
 			ids[row.ID] = true
 			upstreamModels[upstreamID] = true
 			inserted++
+		}
+		if len(in.DeleteIDs) > 0 {
+			return removeModelRoutes(data, in.DeleteIDs, id)
 		}
 		if inserted == 0 {
 			return errImportNoChanges

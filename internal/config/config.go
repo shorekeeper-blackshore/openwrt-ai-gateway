@@ -32,13 +32,13 @@ type Model struct {
 	UpstreamModel   string   `json:"upstream_model"`
 	Enabled         bool     `json:"enabled"`
 	Capabilities    []string `json:"capabilities"`
-	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
 }
 
 type Key struct {
 	ID         string     `json:"id"`
 	Name       string     `json:"name"`
 	Models     []string   `json:"models"`
+	AllModels  bool       `json:"all_models,omitempty"`
 	Enabled    bool       `json:"enabled"`
 	Deleted    bool       `json:"deleted,omitempty"`
 	Digest     string     `json:"digest,omitempty"`
@@ -189,11 +189,6 @@ func (d Data) Validate() error {
 	for _, m := range d.Models {
 		if !idPattern.MatchString(m.ID) || models[m.ID] || !channels[m.ChannelID] || !upstreamModelPattern.MatchString(m.UpstreamModel) {
 			return errors.New("无效或重复的模型 ID、上游模型或关联渠道")
-		}
-		switch m.ReasoningEffort {
-		case "", "minimal", "low", "medium", "high", "xhigh":
-		default:
-			return errors.New("无效的思考等级")
 		}
 		if len(m.Capabilities) > 16 {
 			return errors.New("模型能力数量超过上限")

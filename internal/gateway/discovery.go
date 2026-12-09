@@ -25,9 +25,8 @@ const (
 var ErrModelScanBusy = errors.New("Too many concurrent model scans")
 
 type DiscoveredModel struct {
-	ID              string   `json:"id"`
-	Name            string   `json:"name"`
-	ReasoningLevels []string `json:"reasoning_levels,omitempty"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 type upstreamModel struct {
@@ -35,11 +34,7 @@ type upstreamModel struct {
 	Name                      string   `json:"name"`
 	DisplayName               string   `json:"display_name"`
 	GeminiDisplayName         string   `json:"displayName"`
-	GenerationMethods         []string `json:"supportedGenerationMethods"`
-	ReasoningLevels           []string `json:"reasoning_levels"`
-	GeminiReasoningLevels     []string `json:"reasoningLevels"`
-	SupportedReasoningLevels  []string `json:"supported_reasoning_levels"`
-	SupportedReasoningEfforts []string `json:"supported_reasoning_efforts"`
+	GenerationMethods []string `json:"supportedGenerationMethods"`
 }
 
 type upstreamModelPage struct {
@@ -218,17 +213,5 @@ func (m upstreamModel) discovered(gemini bool) DiscoveredModel {
 	if len(id) > 256 {
 		return DiscoveredModel{}
 	}
-	var levels []string
-	for _, values := range [][]string{m.ReasoningLevels, m.GeminiReasoningLevels, m.SupportedReasoningLevels, m.SupportedReasoningEfforts} {
-		for _, value := range values {
-			value = strings.ToLower(value)
-			switch value {
-			case "minimal", "low", "medium", "high", "xhigh":
-				if !slices.Contains(levels, value) {
-					levels = append(levels, value)
-				}
-			}
-		}
-	}
-	return DiscoveredModel{ID: id, Name: name, ReasoningLevels: levels}
+	return DiscoveredModel{ID: id, Name: name}
 }

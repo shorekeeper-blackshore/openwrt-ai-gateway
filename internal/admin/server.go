@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -75,6 +78,7 @@ type Server struct {
 	store        *config.Store
 	modelScanner *gateway.Handler
 	passwordFile string
+	ticketDir    string
 	location     *time.Location
 	metrics      Metrics
 	mu           sync.Mutex
@@ -87,7 +91,7 @@ func New(store *config.Store, passwordFile string, location *time.Location, metr
 	if location == nil {
 		location = time.UTC
 	}
-	s := &Server{store: store, modelScanner: gateway.New(store, nil), passwordFile: passwordFile, location: location, metrics: metrics, sessions: map[string]session{}, attempts: map[string][]time.Time{}}
+	s := &Server{store: store, modelScanner: gateway.New(store, nil), passwordFile: passwordFile, ticketDir: filepath.Join(filepath.Dir(passwordFile), "luci-tickets"), location: location, metrics: metrics, sessions: map[string]session{}, attempts: map[string][]time.Time{}}
 	return s
 }
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -95,7 +99,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 	switch r.URL.Path {
-	case "/", "/style.css", "/app.js":
+	case "/", "/style.css", "/app.js", "/favicon.svg":
 		name := strings.TrimPrefix(r.URL.Path, "/")
 		if name == "" {
 			name = "index.html"
@@ -112,12 +116,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/css; charset=utf-8")
 		case "app.js":
 			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		case "favicon.svg":
+			w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
 		}
 		_, _ = w.Write(data)
 		return
 	}
 	if r.URL.Path == "/api/admin/login" && r.Method == http.MethodPost {
 		s.login(w, r)
+		return
+	}
+	if r.URL.Path == "/api/admin/luci-login" && r.Method == http.MethodPost {
+		s.luciLogin(w, r)
 		return
 	}
 	if r.URL.Path == "/api/admin/logout" && r.Method == http.MethodPost {
@@ -224,15 +234,59 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, 401, "invalid credentials")
 		return
 	}
-	token, e := config.RandomToken(32)
-	if e != nil {
+	s.createSession(w, r, sha256.Sum256(b))
+}
+func (s *Server) luciLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.mutation(w, r) {
+		return
+	}
+	var in struct {
+		Ticket string `json:"ticket"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(in.Ticket)
+	if err != nil || len(raw) != 32 {
+		s.fail(w, 401, "invalid or expired LuCI authorization")
+		return
+	}
+	passwordHash, err := os.ReadFile(s.passwordFile)
+	if err != nil {
+		s.fail(w, 403, "management password has not been configured")
+		return
+	}
+	// A ticket is a random, one-use filename under the root-owned private state directory.
+	s.mu.Lock()
+	ticketPath := filepath.Join(s.ticketDir, in.Ticket)
+	value, readErr := os.ReadFile(ticketPath)
+	expires, parseErr := strconv.ParseInt(strings.TrimSpace(string(value)), 10, 64)
+	if readErr != nil || parseErr != nil || time.Now().Unix() >= expires {
+		if readErr == nil {
+			_ = os.Remove(ticketPath)
+		}
+		s.mu.Unlock()
+		s.fail(w, 401, "invalid or expired LuCI authorization")
+		return
+	}
+	if err := os.Remove(ticketPath); err != nil {
+		s.mu.Unlock()
+		s.fail(w, 401, "invalid or expired LuCI authorization")
+		return
+	}
+	s.mu.Unlock()
+	s.createSession(w, r, sha256.Sum256(passwordHash))
+}
+func (s *Server) createSession(w http.ResponseWriter, r *http.Request, hash [32]byte) {
+	token, err := config.RandomToken(32)
+	if err != nil {
 		s.fail(w, 500, "internal error")
 		return
 	}
 	s.mu.Lock()
 	now := time.Now()
 	for id, entry := range s.sessions {
-		if now.After(entry.expires) || entry.passwordHash != sha256.Sum256(b) {
+		if now.After(entry.expires) || entry.passwordHash != hash {
 			delete(s.sessions, id)
 		}
 	}
@@ -242,9 +296,10 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	s.sessions[token] = session{expires: now.Add(12 * time.Hour), passwordHash: sha256.Sum256(b)}
+	s.sessions[token] = session{expires: now.Add(12 * time.Hour), passwordHash: hash}
 	s.mu.Unlock()
-	http.SetCookie(w, &http.Cookie{Name: "aigateway_admin", Value: token, Path: "/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, Expires: time.Now().Add(12 * time.Hour)})
+	expires := time.Now().Add(12 * time.Hour)
+	http.SetCookie(w, &http.Cookie{Name: "aigateway_admin", Value: token, Path: "/", HttpOnly: true, Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode, Expires: expires})
 	s.json(w, 200, map[string]bool{"ok": true})
 }
 func (s *Server) rate(w http.ResponseWriter, r *http.Request) bool {

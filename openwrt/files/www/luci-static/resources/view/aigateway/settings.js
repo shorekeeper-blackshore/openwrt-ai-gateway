@@ -12,13 +12,23 @@ const setPassword = rpc.declare({
 	reject: true
 });
 
+const issueAdminTicket = rpc.declare({
+	object: 'aigateway',
+	method: 'issue_admin_ticket',
+	params: [],
+	reject: true
+});
+
 function adminLink() {
 	let host = uci.get('aigateway', 'main', 'admin_host') || '127.0.0.1';
 	const port = uci.get('aigateway', 'main', 'admin_port') || '8318';
 	const tls = uci.get('aigateway', 'main', 'admin_cert') && uci.get('aigateway', 'main', 'admin_key');
+	const section = E('div', { class: 'cbi-section' }, [ E('h3', {}, 'AI 网关管理') ]);
 
-	if (host === '127.0.0.1' || host === '::1')
-		return E('p', {}, '管理端当前仅监听路由器的回环地址。如需在浏览器中访问，请使用 SSH 隧道，或将管理端绑定到可访问的局域网地址。');
+	if (host === '127.0.0.1' || host === '::1') {
+		section.append(E('p', {}, '管理端当前仅监听路由器的回环地址。请先将管理端绑定到可访问的局域网地址，再从此处安全打开管理页面。'));
+		return section;
+	}
 
 	if (host === '0.0.0.0' || host === '::')
 		host = window.location.hostname;
@@ -27,13 +37,35 @@ function adminLink() {
 
 	try {
 		const url = new URL((tls ? 'https://' : 'http://') + host + ':' + port + '/');
-		return E('p', {}, E('a', {
-			href: url.href,
-			target: '_blank',
-			rel: 'noopener noreferrer'
-		}, '打开 AI 网关管理页面'));
+		const button = E('button', { type: 'button', class: 'btn cbi-button cbi-button-action' }, '打开 AI 网关管理页面');
+		const status = E('p', { role: 'status', 'aria-live': 'polite' });
+		button.addEventListener('click', async function() {
+			const tab = window.open('about:blank', '_blank');
+			if (!tab) {
+				status.textContent = '浏览器阻止了新窗口，请允许此路由器页面打开新窗口后重试。';
+				return;
+			}
+			tab.opener = null;
+			button.disabled = true;
+			status.textContent = '正在验证 LuCI 登录会话…';
+			try {
+				const result = await issueAdminTicket();
+				if (!result || result.ok !== true || !/^[A-Za-z0-9_-]{43}$/.test(result.ticket || ''))
+					throw new Error('ticket issuance failed');
+				tab.location.replace(url.href + '#luci_ticket=' + encodeURIComponent(result.ticket));
+				status.textContent = '已通过 LuCI 会话认证。';
+			} catch (error) {
+				tab.close();
+				status.textContent = 'LuCI 会话认证失败，请确认已登录并拥有 AI 网关 LuCI 权限。';
+			} finally {
+				button.disabled = false;
+			}
+		});
+		section.append(E('p', {}, '通过当前 LuCI 登录会话认证，无需再次输入 AI 网关管理员密码。'), button, status);
+		return section;
 	} catch (error) {
-		return E('p', {}, '配置的管理端地址无效。');
+		section.append(E('p', {}, '配置的管理端地址无效。'));
+		return section;
 	}
 }
 
@@ -143,8 +175,9 @@ return view.extend({
 		tlsPath('admin_key', '管理端 TLS 私钥', 'admin_cert');
 
 		return map.render().then(function(node) {
-			node.append(adminLink(), passwordPanel());
-			return node;
+			const page = E('div');
+			page.append(adminLink(), node, passwordPanel());
+			return page;
 		});
 	}
 });
