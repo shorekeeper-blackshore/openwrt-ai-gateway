@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"aigateway/internal/protocol"
 )
 
 type Channel struct {
@@ -27,11 +29,11 @@ type Channel struct {
 }
 
 type Model struct {
-	ID              string   `json:"id"`
-	ChannelID       string   `json:"channel_id"`
-	UpstreamModel   string   `json:"upstream_model"`
-	Enabled         bool     `json:"enabled"`
-	Capabilities    []string `json:"capabilities"`
+	ID            string   `json:"id"`
+	ChannelID     string   `json:"channel_id"`
+	UpstreamModel string   `json:"upstream_model"`
+	Enabled       bool     `json:"enabled"`
+	Capabilities  []string `json:"capabilities"`
 }
 
 type Key struct {
@@ -53,10 +55,11 @@ type Retention struct {
 }
 
 type Data struct {
-	Channels  []Channel `json:"channels"`
-	Models    []Model   `json:"models"`
-	Keys      []Key     `json:"keys"`
-	Retention Retention `json:"retention"`
+	Channels          []Channel                  `json:"channels"`
+	Models            []Model                    `json:"models"`
+	Keys              []Key                      `json:"keys"`
+	Retention         Retention                  `json:"retention"`
+	ReasoningMappings protocol.ReasoningMappings `json:"reasoning_mappings,omitempty"`
 }
 
 type Store struct {
@@ -87,6 +90,7 @@ func Open(dir string) (*Store, error) {
 }
 
 func clone(d Data) Data {
+	d.ReasoningMappings = d.ReasoningMappings.Clone()
 	d.Channels = append([]Channel{}, d.Channels...)
 	d.Models = append([]Model{}, d.Models...)
 	d.Keys = append([]Key{}, d.Keys...)
@@ -158,6 +162,11 @@ var idPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$`)
 var upstreamModelPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,255}$`)
 
 func (d Data) Validate() error {
+	if d.ReasoningMappings != nil {
+		if err := d.ReasoningMappings.Validate(); err != nil {
+			return err
+		}
+	}
 	if len(d.Channels) > 64 || len(d.Models) > 256 || len(d.Keys) > 2048 {
 		return errors.New("配置数量超过上限")
 	}

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -86,6 +87,27 @@ func run(args []string) error {
 	}
 }
 
+// Migrate historical labels before removing legacy key tombstones. Leaving the
+// config alone if the ledger write fails keeps the migration retryable.
+func pruneDeletedKeys(store *config.Store, ledger *meter.Ledger) error {
+	names := make(map[string]string)
+	for _, key := range store.Snapshot().Keys {
+		if key.Deleted {
+			names[key.ID] = key.Name
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	if err := ledger.SeedKeyNames(names); err != nil {
+		return err
+	}
+	return store.Update(func(data *config.Data) error {
+		data.Keys = slices.DeleteFunc(data.Keys, func(key config.Key) bool { return key.Deleted })
+		return nil
+	})
+}
+
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	dir := fs.String("config-dir", "/etc/aigateway", "private configuration directory")
@@ -117,6 +139,9 @@ func serve(args []string) error {
 		return err
 	}
 	defer ledger.Close()
+	if err := pruneDeletedKeys(store, ledger); err != nil {
+		return fmt.Errorf("migrate deleted keys: %w", err)
+	}
 	metrics := newMetrics(ledger, store)
 	if err = metrics.SetRetention(store.Snapshot().Retention); err != nil {
 		return err

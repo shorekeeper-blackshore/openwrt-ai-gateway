@@ -162,6 +162,11 @@ func buildRequest(p Protocol, info RequestInfo, req request) (object, error) {
 			root["generationConfig"] = gen
 		}
 	}
+	reasoning, err := encodeReasoning(p, req.reasoning, req)
+	if err != nil {
+		return nil, err
+	}
+	mergeReasoning(root, reasoning, p)
 	if err := encodeTools(p, root, req.tools, req.choice); err != nil {
 		return nil, err
 	}
@@ -322,7 +327,9 @@ func encodeBlock(p Protocol, part part) (object, error) {
 		if p == Gemini {
 			call := object{"name": part.name, "args": args}
 			put(call, "id", nonemptyOrNil(part.id))
-			return object{"functionCall": call}, nil
+			block := object{"functionCall": call}
+			put(block, "thoughtSignature", part.native["thoughtSignature"])
+			return block, nil
 		}
 		return object{"type": "tool_use", "id": part.id, "name": part.name, "input": args}, nil
 	case "result":

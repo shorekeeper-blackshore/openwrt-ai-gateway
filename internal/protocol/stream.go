@@ -57,6 +57,11 @@ func readFrame(reader *bufio.Reader) (sseFrame, error) {
 // ConvertStream relays or translates provider SSE and reports cumulative usage.
 // A cross-protocol error is returned for the caller to render in its chosen envelope.
 func ConvertStream(from, to Protocol, src io.Reader, dst io.Writer, model string) (Usage, error) {
+	return ConvertStreamWithSignatures(from, to, src, dst, model, nil, "")
+}
+
+// ConvertStreamWithSignatures remembers Gemini signatures against visible call IDs.
+func ConvertStreamWithSignatures(from, to Protocol, src io.Reader, dst io.Writer, model string, signatures *SignatureCache, scope string) (Usage, error) {
 	if !valid(from) || !valid(to) {
 		return Usage{}, invalid("unknown stream protocol")
 	}
@@ -117,6 +122,13 @@ func ConvertStream(from, to Protocol, src io.Reader, dst io.Writer, model string
 	}
 	if !state.terminal && state.finish == "" {
 		return state.usage, upstreamPayload("provider SSE ended before its terminal event")
+	}
+	if from == Gemini && to != Gemini {
+		for _, block := range state.order {
+			if block.kind == "call" {
+				signatures.Put(scope, block.id, text(block.native["thoughtSignature"]))
+			}
+		}
 	}
 	return state.usage, state.finalize()
 }
@@ -337,6 +349,9 @@ func (s *streamWriter) consume(p Protocol, event string, data object) error {
 					return upstreamPayload(err.Error())
 				}
 				for _, block := range parts {
+					if block.kind == "call" {
+						block.native = object{"thoughtSignature": text(raw["thoughtSignature"])}
+					}
 					key := "text"
 					if block.kind == "call" {
 						key = fmt.Sprintf("call.%d", len(s.order))

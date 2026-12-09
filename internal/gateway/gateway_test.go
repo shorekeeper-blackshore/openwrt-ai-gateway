@@ -10,7 +10,7 @@ import (
 	"aigateway/internal/config"
 )
 
-func TestNativeGatewayRoutes(t *testing.T) {
+func TestGatewayProtocolMatrix(t *testing.T) {
 	const token = "aigw_test_gateway_token"
 	fixtures := []struct{ protocol, path, request, response, header, expectedAuth string }{
 		{"chat", "/v1/chat/completions", `{"model":"public","messages":[{"role":"user","content":"hi"}]}`, `{"id":"x","model":"upstream","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}`, "Authorization", "Bearer upstream-test"},
@@ -55,28 +55,33 @@ func TestNativeGatewayRoutes(t *testing.T) {
 			}
 			var records []Record
 			handler := New(s, func(r Record) error { records = append(records, r); return nil })
-			req := httptest.NewRequest("POST", fixture.path, strings.NewReader(fixture.request))
-			if fixture.protocol == "gemini" {
-				q := req.URL.Query()
-				q.Set("key", token)
-				req.URL.RawQuery = q.Encode()
-			} else {
-				req.Header.Set("Authorization", "Bearer "+token)
-			}
-			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
-			if rec.Code != 200 || !strings.Contains(rec.Body.String(), "ok") {
-				t.Fatalf("gateway response %d: %s", rec.Code, rec.Body.String())
-			}
-			if len(records) != 1 || records[0].Total != 5 || !records[0].Known || records[0].KeyName != "Test" {
-				t.Fatalf("usage %#v", records)
-			}
-			denied := httptest.NewRequest("POST", strings.ReplaceAll(fixture.path, "public", "hidden"), strings.NewReader(strings.ReplaceAll(fixture.request, "public", "hidden")))
-			denied.Header.Set("Authorization", "Bearer "+token)
-			denyRec := httptest.NewRecorder()
-			handler.ServeHTTP(denyRec, denied)
-			if denyRec.Code != http.StatusForbidden {
-				t.Fatalf("hidden model returned %d", denyRec.Code)
+			for _, downstream := range fixtures {
+				t.Run(downstream.protocol, func(t *testing.T) {
+					records = nil
+					req := httptest.NewRequest("POST", downstream.path, strings.NewReader(downstream.request))
+					if downstream.protocol == "gemini" {
+						q := req.URL.Query()
+						q.Set("key", token)
+						req.URL.RawQuery = q.Encode()
+					} else {
+						req.Header.Set("Authorization", "Bearer "+token)
+					}
+					rec := httptest.NewRecorder()
+					handler.ServeHTTP(rec, req)
+					if rec.Code != 200 || !strings.Contains(rec.Body.String(), "ok") {
+						t.Fatalf("gateway response %d: %s", rec.Code, rec.Body.String())
+					}
+					if len(records) != 1 || records[0].Total != 5 || !records[0].Known || records[0].KeyName != "Test" {
+						t.Fatalf("usage %#v", records)
+					}
+					denied := httptest.NewRequest("POST", strings.ReplaceAll(downstream.path, "public", "hidden"), strings.NewReader(strings.ReplaceAll(downstream.request, "public", "hidden")))
+					denied.Header.Set("Authorization", "Bearer "+token)
+					denyRec := httptest.NewRecorder()
+					handler.ServeHTTP(denyRec, denied)
+					if denyRec.Code != http.StatusForbidden {
+						t.Fatalf("hidden model returned %d", denyRec.Code)
+					}
+				})
 			}
 		})
 	}

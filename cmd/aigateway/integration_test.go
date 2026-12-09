@@ -17,6 +17,7 @@ import (
 	"aigateway/internal/config"
 	"aigateway/internal/gateway"
 	"aigateway/internal/meter"
+	"aigateway/internal/protocol"
 )
 
 func TestManagementAndStreamingUsage(t *testing.T) {
@@ -84,10 +85,72 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 		t.Fatal("favicon missing")
 	}
 	call("POST", "/api/admin/login", map[string]string{"password": "test-only-password"}, 200)
+	t.Run("reasoning mapping persistence and reset", func(t *testing.T) {
+		const path = "/api/admin/reasoning-mappings"
+		type view struct {
+			Defaults  protocol.ReasoningMappings
+			Overrides protocol.ReasoningMappings
+		}
+		read := func(raw []byte) view {
+			t.Helper()
+			var out view
+			if err := json.Unmarshal(raw, &out); err != nil {
+				t.Fatal(err)
+			}
+			if out.Defaults[protocol.Chat][protocol.Gemini]["max"] != "high" {
+				t.Fatalf("incorrect defaults: %s", raw)
+			}
+			return out
+		}
+		if len(read(call("GET", path, nil, 200)).Overrides) != 0 {
+			t.Fatal("new config has overrides")
+		}
+		for _, payload := range []string{
+			`{"overrides":{"openai_chat":{"openai_chat":{"low":"medium"}}}}`,
+			`{"overrides":{"openai_chat":{"gemini":{"low":"max"}}}}`,
+			`{"overrides":{"anthropic_messages":{"openai_chat":{"minimal":"low"}}}}`,
+		} {
+			call("PUT", path, json.RawMessage(payload), 400)
+		}
+		const custom = `{"overrides":{"openai_chat":{"gemini":{"max":"low"},"anthropic_messages":{"max":"medium"}},"openai_responses":{"gemini":{"max":"medium"}}}}`
+		if read(call("PUT", path, json.RawMessage(custom), 200)).Overrides[protocol.Chat][protocol.Gemini]["max"] != "low" {
+			t.Fatal("saved override missing from response")
+		}
+		reopen := func() protocol.ReasoningMappings {
+			t.Helper()
+			disk, err := config.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return disk.Snapshot().ReasoningMappings
+		}
+		if reopen()[protocol.Chat][protocol.Gemini]["max"] != "low" {
+			t.Fatal("override lost when reopening store")
+		}
+		store.Snapshot().ReasoningMappings[protocol.Chat][protocol.Gemini]["max"] = "high"
+		if read(call("GET", path, nil, 200)).Overrides[protocol.Chat][protocol.Gemini]["max"] != "low" {
+			t.Fatal("snapshot shares mutable mappings with store")
+		}
+		if len(read(call("DELETE", path, nil, 200)).Overrides) != 0 || len(reopen()) != 0 {
+			t.Fatal("reset did not clear persisted overrides")
+		}
+	})
+	forwardedEfforts := make(chan string, 3)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var forwarded map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&forwarded); err != nil || forwarded["reasoning_effort"] != nil {
-			t.Errorf("gateway unexpectedly changed reasoning settings: %v (%v)", forwarded["reasoning_effort"], err)
+		if err := json.NewDecoder(r.Body).Decode(&forwarded); err != nil {
+			t.Errorf("invalid upstream request: %v", err)
+		}
+		effort, _ := forwarded["reasoning_effort"].(string)
+		if thinking, ok := forwarded["thinking"].(map[string]any); effort == "" && ok {
+			effort, _ = thinking["type"].(string)
+		}
+		if effort != "" {
+			select {
+			case forwardedEfforts <- effort:
+			default:
+				t.Error("too many upstream requests with reasoning effort")
+			}
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, "data: {\"id\":\"chat-test\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chat-test\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"chat-test\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":5,\"total_tokens\":12}}\n\ndata: [DONE]\n\n")
@@ -132,6 +195,10 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 	if log := call("GET", "/api/admin/logs", nil, 200); !bytes.Contains(log, []byte(`"rows":[]`)) {
 		t.Fatalf("uncleared logs: %s", log)
 	}
+	call("DELETE", "/api/admin/usage", map[string]any{}, 200)
+	if usage := call("GET", "/api/admin/usage?period=today", nil, 200); !bytes.Contains(usage, []byte(`"rows":[]`)) {
+		t.Fatalf("zero-use key remained in usage statistics: %s", usage)
+	}
 	keyPath := "/api/admin/keys/" + key["id"]
 	settings := map[string]any{"name": "Example", "enabled": true, "models": []string{"demo"}, "token_limit": 12}
 	call("PUT", keyPath, settings, 200)
@@ -168,6 +235,46 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 		t.Fatalf("batch did not preserve the unrelated route and whitelist entry: models=%d, whitelist=%v", len(data.Models), data.Keys[0].Models)
 	}
 	checkInference(200)
+	t.Run("reasoning logs match request and upstream payload", func(t *testing.T) {
+		const path = "/api/admin/reasoning-mappings"
+		const cross = `{"model":"demo","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"adaptive"},"output_config":{"effort":"max"}}`
+		const native = `{"model":"demo","stream":true,"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"xhigh"}`
+		check := func(endpoint, body, downstream, upstream string) {
+			t.Helper()
+			request := httptest.NewRequest("POST", endpoint, strings.NewReader(body))
+			request.Header.Set("Authorization", "Bearer "+key["key"])
+			response := httptest.NewRecorder()
+			api.ServeHTTP(response, request)
+			if response.Code != 200 {
+				t.Fatalf("inference %d: %s", response.Code, response.Body.String())
+			}
+			select {
+			case got := <-forwardedEfforts:
+				if got != upstream {
+					t.Fatalf("forwarded effort %q, want %q", got, upstream)
+				}
+			default:
+				if upstream != "unspecified" {
+					t.Fatal("upstream request omitted effort")
+				}
+			}
+			raw := call("GET", "/api/admin/logs?limit=1", nil, 200)
+			var logs admin.LogPage
+			if err := json.Unmarshal(raw, &logs); err != nil || len(logs.Rows) != 1 {
+				t.Fatalf("unexpected logs: %s (%v)", raw, err)
+			}
+			if row := logs.Rows[0]; row.DownstreamReasoning != downstream || row.UpstreamReasoning != upstream {
+				t.Fatalf("unexpected reasoning log: %+v", row)
+			}
+		}
+		call("PUT", path, json.RawMessage(`{"overrides":{"anthropic_messages":{"openai_chat":{"max":"low"}},"openai_chat":{"anthropic_messages":{"xhigh":"low"}}}}`), 200)
+		check("/v1/messages", cross, "max", "low")
+		check("/v1/chat/completions", native, "xhigh", "xhigh")
+		check("/v1/chat/completions", strings.Replace(native, `"reasoning_effort":"xhigh"`, `"thinking":{"type":"enabled"}`, 1), "enabled", "enabled")
+		check("/v1/messages", strings.Replace(cross, `,"thinking":{"type":"adaptive"},"output_config":{"effort":"max"}`, "", 1), "unspecified", "unspecified")
+		call("DELETE", path, nil, 200)
+		check("/v1/messages", cross, "max", "high")
+	})
 	call("PUT", "/api/admin/channels/other", config.Channel{Name: "Other", Protocol: "chat", BaseURL: upstream.URL}, 200)
 	call("PUT", "/api/admin/models/other-model", config.Model{ChannelID: "other", UpstreamModel: "other", Enabled: true}, 200)
 	selection := map[string]any{
@@ -188,6 +295,25 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 	if data := store.Snapshot(); len(data.Models) != 1 || data.Models[0].ID != "other-model" {
 		t.Fatalf("discovery deletion did not preserve the other channel: %v", data.Models)
 	}
+	t.Run("unattributed usage follows known models", func(t *testing.T) {
+		for _, entry := range []meter.Entry{
+			{KeyID: key["id"], TotalTokens: 100, UsageKnown: true},
+			{KeyID: key["id"], Model: "another", TotalTokens: 1, UsageKnown: true},
+		} {
+			if err := ledger.Add(entry); err != nil {
+				t.Fatal(err)
+			}
+		}
+		raw := call("GET", "/api/admin/usage?period=today", nil, 200)
+		var out struct{ Rows []admin.UsageTotal }
+		if err := json.Unmarshal(raw, &out); err != nil || len(out.Rows) != 1 {
+			t.Fatalf("unexpected usage: %s (%v)", raw, err)
+		}
+		models := out.Rows[0].Models
+		if len(models) != 3 || models[0].Model != "demo" || models[1].Model != "another" || models[2].Model != "" {
+			t.Fatalf("unexpected model usage order: %+v", models)
+		}
+	})
 	setPassword("test-password-rotated")
 	call("GET", "/api/admin/config", nil, 401)
 }

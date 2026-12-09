@@ -32,36 +32,50 @@ type Metrics interface {
 	Usage(keyID string, from, to time.Time) []UsageTotal
 	Logs(query LogQuery) LogPage
 	DeleteLogs(before time.Time) (int, error)
+	DeleteUsage() (int, error)
 	SetRetention(config.Retention) error
 }
 type UsageTotal struct {
-	KeyID           string `json:"key_id"`
-	KeyName         string `json:"key_name"`
+	KeyID           string       `json:"key_id"`
+	KeyName         string       `json:"key_name"`
+	Requests        int64        `json:"requests"`
+	InputTokens     int64        `json:"input_tokens"`
+	OutputTokens    int64        `json:"output_tokens"`
+	TotalTokens     int64        `json:"total_tokens"`
+	UnknownRequests int64        `json:"unknown_requests"`
+	Models          []ModelUsage `json:"models,omitempty"`
+}
+
+type ModelUsage struct {
+	Model           string `json:"model"`
 	Requests        int64  `json:"requests"`
 	InputTokens     int64  `json:"input_tokens"`
 	OutputTokens    int64  `json:"output_tokens"`
 	TotalTokens     int64  `json:"total_tokens"`
 	UnknownRequests int64  `json:"unknown_requests"`
 }
+
 type LogQuery struct {
 	KeyID  string
 	Limit  int
 	Before string
 }
 type LogRecord struct {
-	ID           string    `json:"id"`
-	Time         time.Time `json:"time"`
-	IP           string    `json:"ip"`
-	KeyID        string    `json:"key_id"`
-	KeyName      string    `json:"key_name"`
-	Model        string    `json:"model"`
-	Status       int       `json:"status"`
-	InputTokens  int64     `json:"input_tokens"`
-	OutputTokens int64     `json:"output_tokens"`
-	TotalTokens  int64     `json:"total_tokens"`
-	UsageKnown   bool      `json:"usage_known"`
-	DurationMS   int64     `json:"duration_ms"`
-	Protocol     string    `json:"protocol"`
+	ID                  string    `json:"id"`
+	Time                time.Time `json:"time"`
+	IP                  string    `json:"ip"`
+	KeyID               string    `json:"key_id"`
+	KeyName             string    `json:"key_name"`
+	Model               string    `json:"model"`
+	Status              int       `json:"status"`
+	InputTokens         int64     `json:"input_tokens"`
+	OutputTokens        int64     `json:"output_tokens"`
+	TotalTokens         int64     `json:"total_tokens"`
+	UsageKnown          bool      `json:"usage_known"`
+	DurationMS          int64     `json:"duration_ms"`
+	Protocol            string    `json:"protocol"`
+	DownstreamReasoning string    `json:"downstream_reasoning,omitempty"`
+	UpstreamReasoning   string    `json:"upstream_reasoning,omitempty"`
 }
 type LogPage struct {
 	Rows       []LogRecord `json:"rows"`
@@ -158,10 +172,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.key(w, r, p)
 	case p == "/usage" && r.Method == "GET":
 		s.usage(w, r)
+	case p == "/usage" && r.Method == "DELETE":
+		s.deleteUsage(w)
 	case p == "/logs" && r.Method == "GET":
 		s.logs(w, r)
 	case p == "/logs" && r.Method == "DELETE":
 		s.deleteLogs(w, r)
+	case p == "/reasoning-mappings":
+		s.reasoningMappings(w, r)
 	case p == "/retention" && r.Method == "PUT":
 		s.retention(w, r)
 	default:

@@ -21,6 +21,7 @@ type request struct {
 	messages                              []message
 	tools                                 []object
 	choice                                object
+	reasoning                             reasoningConfig
 	temperature, topP, max, stops, format any
 }
 
@@ -37,7 +38,7 @@ func InspectRequest(p Protocol, body []byte) (RequestInfo, error) {
 }
 
 func inspect(p Protocol, root object) (RequestInfo, error) {
-	info := RequestInfo{Model: text(root["model"]), Stream: flag(root["stream"])}
+	info := RequestInfo{Model: text(root["model"]), Stream: flag(root["stream"]), Reasoning: reasoningLogValue(p, root)}
 	if root["model"] != nil {
 		if _, ok := root["model"].(string); !ok {
 			return info, invalid("model must be a string")
@@ -142,16 +143,29 @@ func ConvertRequest(from, to Protocol, body []byte, opts RequestOptions) ([]byte
 	if opts.Stream != nil {
 		info.Stream = *opts.Stream
 	}
+	marshal := func(payload object) ([]byte, error) {
+		encoded, err := json.Marshal(payload)
+		if err == nil && opts.ObserveReasoning != nil {
+			opts.ObserveReasoning(reasoningLogValue(to, payload))
+		}
+		return encoded, err
+	}
+	passthrough := func() ([]byte, error) {
+		if opts.ObserveReasoning != nil {
+			opts.ObserveReasoning(info.Reasoning)
+		}
+		return body, nil
+	}
 	if from == to {
 		if to == Gemini {
 			if root["model"] == nil && root["stream"] == nil {
-				return body, nil
+				return passthrough()
 			}
 			delete(root, "model")
 			delete(root, "stream")
 		} else {
 			if (opts.Model == "" || opts.Model == text(root["model"])) && (opts.Stream == nil || *opts.Stream == flag(root["stream"])) {
-				return body, nil
+				return passthrough()
 			}
 			if opts.Model != "" {
 				root["model"] = opts.Model
@@ -160,13 +174,17 @@ func ConvertRequest(from, to Protocol, body []byte, opts RequestOptions) ([]byte
 				root["stream"] = *opts.Stream
 			}
 		}
-		return json.Marshal(root)
+		return marshal(root)
 	}
 	for _, capability := range info.RequiredCapabilities {
 		switch capability {
-		case CapabilityNativeTools, CapabilityReasoning, CapabilityMultimodal:
+		case CapabilityNativeTools, CapabilityMultimodal:
 			return nil, unsupported(capability)
 		}
+	}
+	reasoning, err := parseReasoning(from, root)
+	if err != nil {
+		return nil, err
 	}
 	if err := checkCrossRequest(from, to, root); err != nil {
 		return nil, err
@@ -175,11 +193,25 @@ func ConvertRequest(from, to Protocol, body []byte, opts RequestOptions) ([]byte
 	if err != nil {
 		return nil, err
 	}
+	reasoning.mode = opts.ReasoningMappings.resolve(from, to, reasoning.mode)
+	req.reasoning = reasoning
+	if to == Gemini && opts.GeminiSignature != nil {
+		for i := range req.messages {
+			for j := range req.messages[i].parts {
+				block := &req.messages[i].parts[j]
+				if block.kind == "call" {
+					if signature := opts.GeminiSignature(block.id); signature != "" {
+						block.native = object{"thoughtSignature": signature}
+					}
+				}
+			}
+		}
+	}
 	out, err := buildRequest(to, info, req)
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(out)
+	return marshal(out)
 }
 
 func checkCrossRequest(from, to Protocol, root object) error {

@@ -111,6 +111,10 @@ func (s *streamWriter) append(key string, delta part) error {
 	}
 	block.id = nonempty(block.id, delta.id)
 	block.name = nonempty(block.name, delta.name)
+	if signature := text(delta.native["thoughtSignature"]); signature != "" {
+		if block.native == nil { block.native = object{} }
+		block.native["thoughtSignature"] = signature
+	}
 	previous := block.buffer.Len()
 	block.buffer.WriteString(delta.value)
 	if block.kind == "call" && block.name == "" {

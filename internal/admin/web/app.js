@@ -10,13 +10,24 @@ const pages = {
   dashboard: ['概览', '查看网关配置与今日请求用量'],
   channels: ['上游渠道', '维护上游服务连接及认证信息'],
   routes: ['模型路由', '管理公开模型与上游模型映射'],
+  reasoning: ['思考等级映射', '按来源协议配置跨协议思考等级转换'],
   keys: ['下游密钥', '管理客户端访问权限与模型白名单'],
   usage: ['用量统计', '按下游密钥查看请求及 Token 使用量'],
-  logs: ['请求日志', '查询请求记录并清理历史日志'],
-  settings: ['日志设置', '配置自动清理与近期日志保护策略']
+  logs: ['请求日志', '查询请求记录'],
+  settings: ['设置', '管理日志保留和数据清理']
 };
 const protocols = { chat:'OpenAI Chat', responses:'OpenAI Responses', anthropic:'Anthropic', gemini:'Gemini' };
-const state = { page:'dashboard', config:null, generation:0, period:'today', from:'', to:'', logKey:'', limit:50, cursors:[''], next:'', routes:{ query:'', page:1, size:20 } };
+const state = { page:sessionStorage.getItem('admin-page') || 'dashboard', config:null, generation:0, period:'today', from:'', to:'', logKey:'', limit:50, cursors:[''], next:'', routes:{ query:'', page:1, size:20 }, reasoning:{ source:'', drafts:new Map(), pending:null }, expandedUsage:new Set() };
+if (!Object.hasOwn(pages,state.page)) state.page='dashboard';
+const refreshPages = new Set(['dashboard','usage','logs']);
+let autoRefreshBusy = false;
+let autoRefreshTimer = null;
+let navigating = false;
+
+function canAutoRefresh() {
+  return !$('app').hidden && !document.hidden && !$('editor').open && !$('discovery').open &&
+    !document.activeElement?.matches('input,select,textarea');
+}
 const num = n => Number(n || 0).toLocaleString('zh-CN');
 const tokenNum = n => {
   const value = Number(n || 0);
@@ -45,6 +56,7 @@ function showLogin() {
   state.generation++;
   state.config = null;
   state.routes = { query:'', page:1, size:20 };
+  state.reasoning = { source:'', drafts:new Map(), pending:null };
   $('app').hidden = true;
   $('login').hidden = false;
   $('content').replaceChildren();
@@ -57,6 +69,12 @@ function showApp() {
   $('app').hidden = false;
   $('password').value = '';
   navigate(state.page);
+  if (autoRefreshTimer) clearInterval(autoRefreshTimer);
+  autoRefreshTimer = setInterval(()=>{
+    if (navigating || autoRefreshBusy || !refreshPages.has(state.page) || !canAutoRefresh()) return;
+    autoRefreshBusy = true;
+    refreshData().finally(() => { autoRefreshBusy = false; });
+  },10000);
 }
 function notice(text='', error=false) {
   $('notice').textContent = text;
@@ -136,8 +154,12 @@ function editor(title, fields, save) {
 function value(name) { const input = $('editor-form').elements.namedItem(name); return input.type === 'checkbox' ? input.checked : input.value; }
 function listValue(name) { return [...new Set(value(name).split(/[\n,，]/).map(v => v.trim()).filter(Boolean))]; }
 async function remove(collection,id,label) {
-  if (!confirm(`确定删除或停用「${label}」？`)) return;
-  await api(path(collection,id),'DELETE'); await navigate(state.page); notice('操作成功');
+  const prompt = collection === 'keys'
+    ? `确定停用「${label}」？该密钥将无法继续使用，但已有请求日志和用量记录会保留。`
+    : `确定删除「${label}」？`;
+  if (!confirm(prompt)) return;
+  await api(path(collection,id),'DELETE'); await navigate(state.page);
+  notice(collection==='keys'?'密钥已停用，历史日志和用量已保留':'操作成功');
 }
 function channelEditor(row) {
   const r = row || {};
@@ -514,15 +536,130 @@ function routesPage({channels,models}) {
   render();
   return box;
 }
+const reasoningProtocols = {openai_chat:'OpenAI Chat',openai_responses:'OpenAI Responses',anthropic_messages:'Anthropic Messages',gemini:'Gemini'};
+function effortLabel(level, protocol) {
+  if (protocol === 'gemini') return level === 'disabled' ? '禁用' : String(level).toUpperCase();
+  return level === 'disabled' ? '禁用' : String(level);
+}
+function reasoningPage(data) {
+  const view = state.reasoning;
+  if (!data.protocols?.length) { const empty=panel('思考等级映射'); empty.append(el('p','后端未提供可用协议。','muted')); return empty; }
+  if (!data.protocols.some(p=>p.id===view.source)) view.source=data.protocols[0].id;
+  const box=panel('思考等级映射');
+  let busy = false;
+  const tabs=el('div',null,'actions reasoning-tabs');
+  for (const protocol of data.protocols) {
+    const tab = button(reasoningProtocols[protocol.id] || protocol.id, () => {
+      view.source = protocol.id;
+      render();
+    });
+    tab.dataset.protocol = protocol.id;
+    tabs.append(tab);
+  }
+  const note=el('p','映射结果可能受具体模型能力影响；请以目标模型实际支持情况为准。','muted reasoning-note');
+  const scope=el('p','映射对所有跨协议请求生效。同协议保留原始思考等级。','muted reasoning-note');
+  const area=el('div'); const footer=actions();
+  const save=button('保存',saveChanges,'primary'), reset=button('一键还原默认',resetDefaults,'danger');
+  footer.append(save,reset); box.append(tabs,note,scope,area,footer);
+  render();
+  return box;
+  function currentValue(from,to,level) {
+    const k=`${from}\\u0000${to}\\u0000${level}`;
+    if(view.drafts.has(k)) return view.drafts.get(k);
+    return data.overrides?.[from]?.[to]?.[level] ?? '';
+  }
+  function render() {
+    const source=data.protocols.find(p=>p.id===view.source); if(!source)return;
+    const targets=data.protocols.filter(p=>p.id!==source.id);
+    const rows=(source.source_levels||[]).map(level=>[effortLabel(level,source.id),...targets.map(target=>{
+      const supported=target.target_levels||[]; const value=currentValue(source.id,target.id,level);
+      const sel=el('select'); sel.setAttribute('aria-label',`${reasoningProtocols[source.id]||source.id} ${effortLabel(level,source.id)} → ${reasoningProtocols[target.id]||target.id}`);
+      const def=data.defaults?.[source.id]?.[target.id]?.[level];
+      const fallback=def == null ? '不支持' : effortLabel(def,target.id);
+      const placeholder=el('option',`默认（${fallback}）`); placeholder.value=''; sel.append(placeholder);
+      supported.forEach(option=>{const o=el('option',effortLabel(option,target.id));o.value=option;sel.append(o);});
+      sel.value=value || '';
+      sel.disabled=busy;
+      sel.addEventListener('change',()=>{view.drafts.set(`${source.id}\\u0000${target.id}\\u0000${level}`,sel.value); save.disabled=busy||view.drafts.size===0;});
+      return sel;
+    })]);
+    area.replaceChildren(table(['来源思考等级',...targets.map(t=>reasoningProtocols[t.id]||t.id)],rows));
+    save.disabled=busy||view.drafts.size===0; reset.disabled=busy;
+    tabs.querySelectorAll('button').forEach(tab => {
+      const selected = tab.dataset.protocol === source.id;
+      tab.classList.toggle('primary', selected);
+      tab.setAttribute('aria-pressed', String(selected));
+      tab.disabled = busy;
+    });
+  }
+  function setBusy(value){busy=value;render();}
+  async function saveChanges(){
+    if(busy||!view.drafts.size)return;
+    const generation=state.generation, root=$('content'); setBusy(true);
+    try {
+      const overrides=JSON.parse(JSON.stringify(data.overrides||{}));
+      for(const [key,val] of view.drafts){const [from,to,level]=key.split('\\u0000');
+        if(val===''){if(overrides[from]?.[to]){delete overrides[from][to][level];if(!Object.keys(overrides[from][to]).length)delete overrides[from][to];if(!Object.keys(overrides[from]).length)delete overrides[from];}}
+        else {overrides[from]??={};overrides[from][to]??={};overrides[from][to][level]=val;}
+      }
+      await update('PUT', {overrides}, '思考等级映射已保存');
+    } finally {
+      if (box.isConnected) setBusy(false);
+    }
+  }
+  async function resetDefaults(){
+    if (busy) return;
+    setBusy(true);
+    try {
+      await update('DELETE', undefined, '已还原默认映射');
+    } finally {
+      if (box.isConnected) setBusy(false);
+    }
+  }
+  async function update(method, payload, message) {
+    const generation = state.generation;
+    const pending = api('/reasoning-mappings', method, payload).then(result => {
+      view.drafts.clear();
+      if (generation === state.generation && box.isConnected) {
+        $('content').replaceChildren(reasoningPage(result));
+        notice(message);
+      }
+    }).catch(error => {
+      if (generation === state.generation && box.isConnected) notice(error.message, true);
+    });
+    view.pending = pending;
+    try {
+      await pending;
+    } finally {
+      view.pending = null;
+    }
+  }
+}
 function metric(label,value,formatter=num) { const card=el('div',null,'metric'); card.append(el('span',label,'muted'),el('strong',formatter(value))); return card; }
-function usageTable(rows) { return table(['密钥名称','密钥 ID','请求','输入 Token','输出 Token','合计 Token','用量未知请求'],rows.map(r=>[r.key_name,r.key_id,num(r.requests),tokenNum(r.input_tokens),tokenNum(r.output_tokens),tokenNum(r.total_tokens),num(r.unknown_requests)])); }
+function usageTable(rows) {
+  const currentNames = new Map((state.config?.keys || []).map(key=>[key.id,key.name]));
+  const sorted = [...rows].sort((a,b)=>(currentNames.get(a.key_id)||a.key_name||a.key_id).localeCompare(currentNames.get(b.key_id)||b.key_name||b.key_id,'zh-CN'));
+  const output=[];
+  for (const r of sorted) {
+    const models=Array.isArray(r.models)?r.models:[];
+    const expanded=state.expandedUsage.has(r.key_id);
+    const toggle=button(`${expanded?'▾':'▸'} ${currentNames.get(r.key_id)||r.key_name||'已删除密钥'}`,()=>{expanded?state.expandedUsage.delete(r.key_id):state.expandedUsage.add(r.key_id);return navigate(state.page);});
+    toggle.className='usage-expand';
+    output.push([toggle,r.key_id,num(r.requests),tokenNum(r.input_tokens),tokenNum(r.output_tokens),tokenNum(r.total_tokens),num(r.unknown_requests)]);
+    if (expanded) {
+      if (!models.length) output.push([el('span','暂无模型明细（历史用量可能无法按模型还原）','muted'),'', '', '', '', '', '']);
+      else for (const m of models) output.push([el('span',`　└ ${m.model ? m.model : '未知模型/历史用量'}`,'muted'),' ',num(m.requests),tokenNum(m.input_tokens),tokenNum(m.output_tokens),tokenNum(m.total_tokens),num(m.unknown_requests)]);
+    }
+  }
+  return table(['密钥名称 / 模型','密钥 ID','请求','输入 Token','输出 Token','合计 Token','用量未知请求'],output);
+}
 function usageCards(rows) { const cards=el('div',null,'cards'); [['请求数','requests',num],['输入 Token','input_tokens',tokenNum],['输出 Token','output_tokens',tokenNum],['合计 Token','total_tokens',tokenNum],['未知用量请求','unknown_requests',num]].forEach(([label,key,formatter])=>cards.append(metric(label,rows.reduce((sum,r)=>sum+Number(r[key] || 0),0),formatter))); return cards; }
 async function dashboard() {
   const rows=(await api('/usage?period=today')).rows || [];
   const cards=el('div',null,'cards'); const c=state.config;
   cards.append(metric('上游渠道',c.channels.length),metric('模型路由',c.models.length),metric('已启用密钥',c.keys.filter(k=>k.enabled).length));
   const box=panel('今日密钥用量'); box.append(usageTable(rows));
-  const wrap=el('div'); wrap.append(cards,usageCards(rows),box); return wrap;
+  const wrap=el('div'); wrap.dataset.refreshData=''; wrap.append(cards,usageCards(rows),box); return wrap;
 }
 async function usagePage() {
   const box=panel('用量查询'); const filters=el('div',null,'filters');
@@ -534,21 +671,35 @@ async function usagePage() {
   filters.append(period,from,to,button('查询',()=>{if(period.value==='custom'&&(!from.value||!to.value||from.value>to.value)) throw new Error('请选择有效的起止日期'); state.period=period.value; state.from=from.value; state.to=to.value; return navigate('usage');},'primary')); box.append(filters);
   const query=new URLSearchParams({period:state.period}); if(state.period==='custom'){query.set('from',state.from);query.set('to',state.to);}
   const result=await api('/usage?'+query); const rows=result.rows || [];
-  const wrap=el('div'); wrap.append(box,usageCards(rows)); const details=panel('按密钥统计'); details.append(el('p',`${result.from || ''} — ${result.to || ''}`,'muted'),usageTable(rows)); wrap.append(details); return wrap;
+  const wrap = el('div');
+  const data = el('div');
+  data.dataset.refreshData = '';
+  const details = panel('按密钥统计');
+  details.append(el('p', `${result.from || ''} — ${result.to || ''}`, 'muted'), usageTable(rows));
+  data.append(usageCards(rows), details);
+  wrap.append(box, data);
+  return wrap;
+}
+function reasoningLogLabel(value) {
+  if (value === 'unspecified') return '未指定';
+  if (value === 'unknown') return '未知';
+  return value || '—';
 }
 async function logsPage() {
   const box=panel('日志列表'); const filters=el('div',null,'filters');
   const key=select([['','全部密钥'],...state.config.keys.map(k=>[k.id,k.name || k.id])],state.logKey); key.setAttribute('aria-label','密钥筛选');
   const size=select([['20','20 条/页'],['50','50 条/页'],['100','100 条/页']],String(state.limit)); size.setAttribute('aria-label','每页条数');
-  filters.append(key,size,button('筛选',()=>{state.logKey=key.value;state.limit=Number(size.value);state.cursors=[''];return navigate('logs');},'primary'),button('清理日志',clearLogs,'danger')); box.append(filters);
+  filters.append(key,size,button('筛选',()=>{state.logKey=key.value;state.limit=Number(size.value);state.cursors=[''];return navigate('logs');},'primary')); box.append(filters);
   const query=new URLSearchParams({limit:state.limit}); if(state.logKey)query.set('key_id',state.logKey); if(state.cursors.at(-1))query.set('before',state.cursors.at(-1));
-  const result=await api('/logs?'+query); state.next=result.next_before || '';
-  box.append(el('p',`日志存储：${num(result.bytes)} 字节`,'muted'));
-  box.append(table(['时间','IP','密钥','模型','协议','状态','输入 Token','输出 Token','合计 Token','耗时(ms)'],(result.rows || []).map(r=>[r.time,r.ip,r.key_name || r.key_id,r.model,protocols[r.protocol] || r.protocol,r.status,r.usage_known?tokenNum(r.input_tokens):'未知',r.usage_known?tokenNum(r.output_tokens):'未知',r.usage_known?tokenNum(r.total_tokens):'未知',num(r.duration_ms)])));
+  const result=await api('/logs?'+query); const nextCursor=result.next_before || '';
+  const data = el('div');
+  data.dataset.refreshData = '';
+  data.append(el('p',`日志存储：${num(result.bytes)} 字节`,'muted'));
+  data.append(table(['时间','IP','密钥','模型','协议','下游思考等级','上游思考等级','状态','输入 Token','输出 Token','合计 Token','耗时(ms)'],(result.rows || []).map(r=>[r.time,r.ip,r.key_name || r.key_id,r.model,reasoningProtocols[r.protocol] || protocols[r.protocol] || r.protocol,reasoningLogLabel(r.downstream_reasoning),reasoningLogLabel(r.upstream_reasoning),r.status,r.usage_known?tokenNum(r.input_tokens):'未知',r.usage_known?tokenNum(r.output_tokens):'未知',r.usage_known?tokenNum(r.total_tokens):'未知',num(r.duration_ms)])));
   const pagination=el('div',null,'pagination');
   const prev=button('上一页',()=>{state.cursors.pop();return navigate('logs');}); prev.disabled=state.cursors.length<=1;
-  const next=button('下一页',()=>{state.cursors.push(state.next);return navigate('logs');}); next.disabled=!state.next;
-  pagination.append(prev,el('span',`第 ${state.cursors.length} 页`),next); box.append(pagination); return box;
+  const next=button('下一页',()=>{state.cursors.push(nextCursor);return navigate('logs');}); next.disabled=!nextCursor;
+  pagination.append(prev,el('span',`第 ${state.cursors.length} 页`),next); data.append(pagination); box.append(data); return box;
 }
 function clearLogs(){
   editor('清理日志',[field('before','清理此时间之前的记录（可选）','',{type:'datetime-local',help:'留空将请求清理全部日志，近期保护策略仍由服务端执行。'})],async()=>{
@@ -561,19 +712,58 @@ function settingsPage(){
   const box=panel('自动清理'); const f=el('form'); const r=state.config.retention || {};
   f.append(field('max_age_days','最长保留天数',r.max_age_days,{type:'number',min:0,required:true}),field('max_bytes','最大存储字节数',r.max_bytes,{type:'number',min:0,required:true}),field('protect_minutes','近期保护分钟数',r.protect_minutes,{type:'number',min:0,required:true}));
   const submit=el('button','保存设置','primary'); submit.type='submit'; f.append(submit);
-  f.addEventListener('submit',async e=>{e.preventDefault(); submit.disabled=true; try{const payload=Object.fromEntries(['max_age_days','max_bytes','protect_minutes'].map(k=>[k,Number(f.elements.namedItem(k).value)])); await api('/retention','PUT',payload);await navigate('settings');notice('设置已保存');} catch(e){notice(e.message,true);} finally{submit.disabled=false;}}); box.append(f); return box;
+  f.addEventListener('submit',async e=>{e.preventDefault(); submit.disabled=true; try{const payload=Object.fromEntries(['max_age_days','max_bytes','protect_minutes'].map(k=>[k,Number(f.elements.namedItem(k).value)])); await api('/retention','PUT',payload);await navigate('settings');notice('设置已保存');} catch(e){notice(e.message,true);} finally{submit.disabled=false;}}); box.append(f);
+  const usage=panel('用量数据');
+  usage.append(button('清除全部用量数据',async()=>{
+    if(!confirm('确定清除全部用量统计数据？此操作不可撤销，且不会清理请求日志。')) return;
+    const result=await api('/usage','DELETE',{}); state.expandedUsage.clear(); await navigate('settings'); notice(`已清除 ${num(result.deleted || 0)} 条用量记录`);
+  },'danger'));
+  const logs = panel('请求日志');
+  logs.append(button('清理日志', clearLogs, 'danger'));
+  const wrap = el('div');
+  wrap.append(box, usage, logs);
+  return wrap;
 }
+async function refreshData() {
+  const page = state.page;
+  const generation = state.generation;
+  const content = $('content');
+  try {
+    const view = await (page === 'dashboard' ? dashboard() : page === 'usage' ? usagePage() : logsPage());
+    if (generation !== state.generation || !canAutoRefresh()) return;
+    const current = content.querySelector('[data-refresh-data]');
+    const next = view.matches('[data-refresh-data]') ? view : view.querySelector('[data-refresh-data]');
+    if (!current || !next) return;
+    const scrollPositions = Array.from(current.querySelectorAll('.table-wrap'), table => table.scrollLeft);
+    current.replaceWith(next);
+    next.querySelectorAll('.table-wrap').forEach((table, index) => { table.scrollLeft = scrollPositions[index] || 0; });
+  } catch (error) {
+    if (generation === state.generation) notice(error.message, true);
+  }
+}
+
 async function navigate(page){
-  state.page=page; const generation=++state.generation; notice();
+  navigating = true;
+  if (!Object.hasOwn(pages,page)) page='dashboard';
+  state.page=page; sessionStorage.setItem('admin-page',page);
+  const generation=++state.generation; notice();
   $('page-title').textContent=pages[page][0]; $('page-subtitle').textContent=pages[page][1];
   $('nav').querySelectorAll('button').forEach(b=>{b.classList.toggle('active',b.dataset.page===page);});
   $('content').replaceChildren(el('p','加载中…','muted'));
   try {
     const config=await api('/config'); if(generation!==state.generation)return;
     state.config={...config,channels:config.channels || [],models:config.models || [],keys:config.keys || []};
+    if (page === 'reasoning') {
+      await state.reasoning.pending;
+      if (generation !== state.generation) return;
+      const data = await api('/reasoning-mappings');
+      if (generation === state.generation) $('content').replaceChildren(reasoningPage(data));
+      return;
+    }
     const node=await (page==='dashboard'?dashboard():page==='usage'?usagePage():page==='logs'?logsPage():page==='settings'?settingsPage():listPage(page));
     if(generation===state.generation)$('content').replaceChildren(node);
   } catch(e){if(generation===state.generation){$('content').replaceChildren();notice(e.message,true);}}
+  finally { if (generation === state.generation) navigating = false; }
 }
 $('login-form').addEventListener('submit',async e=>{e.preventDefault();const b=e.currentTarget.querySelector('button');b.disabled=true;$('login-error').textContent='';try{await api('/login','POST',{password:$('password').value});showApp();}catch(e){$('login-error').textContent=e.message;}finally{b.disabled=false;}});
 $('logout').addEventListener('click',async()=>{try{await api('/logout','POST');showLogin();}catch(e){notice(e.message,true);}});

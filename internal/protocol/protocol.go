@@ -37,11 +37,16 @@ type RequestInfo struct {
 	Model                string
 	Stream               bool
 	RequiredCapabilities []string
+	Reasoning            string
 }
 
 type RequestOptions struct {
-	Model  string
-	Stream *bool
+	Model             string
+	Stream            *bool
+	GeminiSignature   func(callID string) string
+	ReasoningMappings ReasoningMappings
+	// ObserveReasoning receives the target payload's reasoning setting on successful conversion.
+	ObserveReasoning func(string)
 }
 
 type Usage struct {

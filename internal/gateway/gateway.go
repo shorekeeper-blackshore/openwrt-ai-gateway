@@ -23,12 +23,13 @@ const maxRequest = 8 << 20
 const maxResponse = 8 << 20
 
 type Record struct {
-	Time                                time.Time
-	IP, KeyID, KeyName, Model, Protocol string
-	Status                              int
-	Input, Output, Total                int64
-	Known                               bool
-	Duration                            time.Duration
+	Time                                   time.Time
+	IP, KeyID, KeyName, Model, Protocol    string
+	DownstreamReasoning, UpstreamReasoning string
+	Status                                 int
+	Input, Output, Total                   int64
+	Known                                  bool
+	Duration                               time.Duration
 }
 
 type Handler struct {
@@ -40,10 +41,11 @@ type Handler struct {
 	usage         func(string) (int64, error)
 	quotaMu       sync.Mutex
 	quotaInFlight map[string]bool
+	signatures    *protocol.SignatureCache
 }
 
 func New(store *config.Store, record func(Record) error, usage ...func(string) (int64, error)) *Handler {
-	h := &Handler{store: store, record: record, slots: make(chan struct{}, 8), transports: make(map[string]*http.Transport), quotaInFlight: make(map[string]bool)}
+	h := &Handler{store: store, record: record, slots: make(chan struct{}, 8), transports: make(map[string]*http.Transport), quotaInFlight: make(map[string]bool), signatures: protocol.NewSignatureCache(4096, 30*time.Minute)}
 	if len(usage) > 0 {
 		h.usage = usage[0]
 	}
@@ -211,6 +213,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ip = r.RemoteAddr
 	}
 	var usage protocol.Usage
+	var downstreamReasoning, upstreamReasoning string
 	known := false
 	defer func() {
 		if quotaSlot {
@@ -219,7 +222,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.record == nil {
 			return
 		}
-		if err := h.record(Record{Time: start, IP: ip, KeyID: key.ID, KeyName: key.Name, Model: model, Protocol: string(p), Status: status, Input: usage.InputTokens, Output: usage.OutputTokens, Total: usage.TotalTokens, Known: known, Duration: time.Since(start)}); err != nil {
+		if err := h.record(Record{Time: start, IP: ip, KeyID: key.ID, KeyName: key.Name, Model: model, Protocol: string(p), DownstreamReasoning: downstreamReasoning, UpstreamReasoning: upstreamReasoning, Status: status, Input: usage.InputTokens, Output: usage.OutputTokens, Total: usage.TotalTokens, Known: known, Duration: time.Since(start)}); err != nil {
 			log.Printf("request meter: %v", err)
 		}
 	}()
@@ -261,6 +264,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(400, err.Error())
 		return
 	}
+	downstreamReasoning = info.Reasoning
 	if p != protocol.Gemini {
 		model, stream = info.Model, info.Stream
 	}
@@ -328,7 +332,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	b, err = protocol.ConvertRequest(p, upstream, b, protocol.RequestOptions{Model: route.UpstreamModel, Stream: &stream})
+	scope := key.Digest + "\x00" + c.ID + "\x00" + route.ID + "\x00" + route.UpstreamModel
+	var convertedReasoning string
+	b, err = protocol.ConvertRequest(p, upstream, b, protocol.RequestOptions{
+		ObserveReasoning: func(level string) { convertedReasoning = level },
+		Model:            route.UpstreamModel, Stream: &stream,
+		GeminiSignature:   func(id string) string { return h.signatures.Get(scope, id) },
+		ReasoningMappings: snapshot.ReasoningMappings,
+	})
 	if err != nil {
 		fail(400, err.Error())
 		return
@@ -374,6 +385,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			req.Header.Set("x-goog-api-key", c.APIKey)
 		}
 	}
+	upstreamReasoning = convertedReasoning
 	resp, err := h.client(c.ProxyURL).Do(req)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -410,7 +422,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
 		}
-		usage, err = protocol.ConvertStream(upstream, p, resp.Body, w, model)
+		usage, err = protocol.ConvertStreamWithSignatures(upstream, p, resp.Body, w, model, h.signatures, scope)
 		known = usage.TotalTokens > 0 || usage.InputTokens > 0 || usage.OutputTokens > 0
 		if err != nil {
 			if r.Context().Err() != nil {
@@ -427,7 +439,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(502, "Upstream response exceeds the size limit or was interrupted")
 		return
 	}
-	converted, u, err := protocol.ConvertResponse(upstream, p, raw, model)
+	converted, u, err := protocol.ConvertResponseWithSignatures(upstream, p, raw, model, h.signatures, scope)
 	if err != nil {
 		fail(502, "Invalid or unsupported upstream response")
 		return

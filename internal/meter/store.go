@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 var (
 	ledgerLogs       = []byte("logs")
 	ledgerAggregates = []byte("aggregates")
+	ledgerModels     = []byte("model-aggregates")
 	ledgerLifetime   = []byte("lifetime-tokens")
 	ledgerMeta       = []byte("meta")
 	ledgerSequence   = []byte("sequence")
@@ -29,18 +31,20 @@ var (
 // Entry is the completed request information retained by the ledger. UsageKnown
 // distinguishes a known zero-token response from an unavailable usage report.
 type Entry struct {
-	KeyName      string        `json:"key_name,omitempty"`
-	Protocol     string        `json:"protocol,omitempty"`
-	Time         time.Time     `json:"time"`
-	IP           string        `json:"ip,omitempty"`
-	KeyID        string        `json:"key_id,omitempty"`
-	Model        string        `json:"model,omitempty"`
-	Status       int           `json:"status,omitempty"`
-	InputTokens  int64         `json:"input_tokens"`
-	OutputTokens int64         `json:"output_tokens"`
-	TotalTokens  int64         `json:"total_tokens"`
-	UsageKnown   bool          `json:"usage_known"`
-	Duration     time.Duration `json:"duration,omitempty"`
+	KeyName             string        `json:"key_name,omitempty"`
+	Protocol            string        `json:"protocol,omitempty"`
+	DownstreamReasoning string        `json:"downstream_reasoning,omitempty"`
+	UpstreamReasoning   string        `json:"upstream_reasoning,omitempty"`
+	Time                time.Time     `json:"time"`
+	IP                  string        `json:"ip,omitempty"`
+	KeyID               string        `json:"key_id,omitempty"`
+	Model               string        `json:"model,omitempty"`
+	Status              int           `json:"status,omitempty"`
+	InputTokens         int64         `json:"input_tokens"`
+	OutputTokens        int64         `json:"output_tokens"`
+	TotalTokens         int64         `json:"total_tokens"`
+	UsageKnown          bool          `json:"usage_known"`
+	Duration            time.Duration `json:"duration,omitempty"`
 }
 
 // Aggregate reports totals for a key and local calendar date.
@@ -52,6 +56,8 @@ type Aggregate struct {
 	OutputTokens int64  `json:"output_tokens"`
 	TotalTokens  int64  `json:"total_tokens"`
 	UnknownUsage uint64 `json:"unknown_usage"`
+	KeyName      string `json:"key_name,omitempty"`
+	Model        string `json:"model,omitempty"`
 }
 
 // LogEntry associates a stable monotonically increasing ID with a request.
@@ -105,6 +111,32 @@ func OpenLedger(path string, loc *time.Location) (*Ledger, error) {
 				return e
 			}
 		}
+		models := tx.Bucket(ledgerModels)
+		if models == nil {
+			var e error
+			models, e = tx.CreateBucket(ledgerModels)
+			if e != nil {
+				return e
+			}
+			// Seed complete totals before attributing the subset still present in logs.
+			if err := tx.Bucket(ledgerAggregates).ForEach(func(_, raw []byte) error {
+				var a Aggregate
+				if err := json.Unmarshal(raw, &a); err != nil {
+					return err
+				}
+				a.Model = ""
+				v, err := json.Marshal(a)
+				if err != nil {
+					return err
+				}
+				return models.Put(modelAggregateKey(a.Date, a.KeyID, ""), v)
+			}); err != nil {
+				return err
+			}
+			if err := attributeLegacyModels(tx.Bucket(ledgerLogs), models, loc); err != nil {
+				return err
+			}
+		}
 		if tx.Bucket(ledgerLifetime) == nil {
 			if err := seedLifetimeTokens(tx); err != nil {
 				return err
@@ -133,6 +165,75 @@ func OpenLedger(path string, loc *time.Location) (*Ledger, error) {
 
 func logKey(id uint64) []byte              { k := make([]byte, 8); binary.BigEndian.PutUint64(k, id); return k }
 func aggregateKey(date, key string) []byte { return []byte(date + "\x00" + key) }
+func modelAggregateKey(date, key, model string) []byte {
+	return []byte(date + "\x00" + key + "\x00" + model)
+}
+
+func attributeLegacyModels(logs, models *bolt.Bucket, loc *time.Location) error {
+	return logs.ForEach(func(_, raw []byte) error {
+		var log LogEntry
+		if err := json.Unmarshal(raw, &log); err != nil {
+			return err
+		}
+		e := log.Entry
+		if e.Model == "" || len(e.Model) > 128 || strings.ContainsRune(e.Model, '\x00') {
+			return nil
+		}
+		date := e.Time.In(loc).Format("2006-01-02")
+		unattributedKey := modelAggregateKey(date, e.KeyID, "")
+		raw = models.Get(unattributedKey)
+		if raw == nil {
+			return nil
+		}
+		var residual Aggregate
+		if err := json.Unmarshal(raw, &residual); err != nil {
+			return err
+		}
+		if !e.UsageKnown {
+			e.InputTokens, e.OutputTokens, e.TotalTokens = 0, 0, 0
+		}
+		// A retained log can only move usage that exists in the daily total.
+		if residual.Requests == 0 || (e.UsageKnown && residual.Requests <= residual.UnknownUsage) ||
+			(!e.UsageKnown && residual.UnknownUsage == 0) || e.InputTokens < 0 || e.OutputTokens < 0 || e.TotalTokens < 0 ||
+			e.InputTokens > residual.InputTokens || e.OutputTokens > residual.OutputTokens || e.TotalTokens > residual.TotalTokens {
+			return nil
+		}
+		key := modelAggregateKey(date, e.KeyID, e.Model)
+		model := Aggregate{Date: date, KeyID: e.KeyID, KeyName: e.KeyName, Model: e.Model}
+		if raw := models.Get(key); raw != nil {
+			if err := json.Unmarshal(raw, &model); err != nil {
+				return err
+			}
+		}
+		model.Requests++
+		residual.Requests--
+		if !e.UsageKnown {
+			model.UnknownUsage++
+			residual.UnknownUsage--
+		}
+		model.InputTokens += e.InputTokens
+		model.OutputTokens += e.OutputTokens
+		model.TotalTokens += e.TotalTokens
+		residual.InputTokens -= e.InputTokens
+		residual.OutputTokens -= e.OutputTokens
+		residual.TotalTokens -= e.TotalTokens
+		raw, err := json.Marshal(model)
+		if err != nil {
+			return err
+		}
+		if err := models.Put(key, raw); err != nil {
+			return err
+		}
+		if residual.Requests == 0 && residual.InputTokens == 0 && residual.OutputTokens == 0 && residual.TotalTokens == 0 {
+			return models.Delete(unattributedKey)
+		}
+		raw, err = json.Marshal(residual)
+		if err != nil {
+			return err
+		}
+		return models.Put(unattributedKey, raw)
+	})
+}
 
 // seedLifetimeTokens runs only when the bucket is absent. A failed seed rolls
 // back the new bucket so the next open cannot mistake it for a completed seed.
@@ -249,6 +350,9 @@ func (l *Ledger) Add(e Entry) error {
 			}
 		}
 		a.Requests++
+		if e.KeyName != "" {
+			a.KeyName = e.KeyName
+		}
 		if e.UsageKnown {
 			a.InputTokens = saturatingTokenSum(a.InputTokens, e.InputTokens)
 			a.OutputTokens = saturatingTokenSum(a.OutputTokens, e.OutputTokens)
@@ -263,7 +367,39 @@ func (l *Ledger) Add(e Entry) error {
 		if err != nil {
 			return err
 		}
-		return b.Put(k, raw)
+		if err := b.Put(k, raw); err != nil {
+			return err
+		}
+		mb := tx.Bucket(ledgerModels)
+		model := e.Model
+		// Gateway route IDs are bounded. Unattributed requests still count if a
+		// caller supplies an oversized or invalid model identifier.
+		if len(model) > 128 || strings.ContainsRune(model, '\x00') {
+			model = ""
+		}
+		mk := modelAggregateKey(date, e.KeyID, model)
+		ma := Aggregate{KeyID: e.KeyID, KeyName: a.KeyName, Date: date, Model: model}
+		if old := mb.Get(mk); old != nil {
+			if err := json.Unmarshal(old, &ma); err != nil {
+				return err
+			}
+			if e.KeyName != "" {
+				ma.KeyName = e.KeyName
+			}
+		}
+		ma.Requests++
+		if e.UsageKnown {
+			ma.InputTokens = saturatingTokenSum(ma.InputTokens, e.InputTokens)
+			ma.OutputTokens = saturatingTokenSum(ma.OutputTokens, e.OutputTokens)
+			ma.TotalTokens = saturatingTokenSum(ma.TotalTokens, e.TotalTokens)
+		} else {
+			ma.UnknownUsage++
+		}
+		raw, err = json.Marshal(ma)
+		if err != nil {
+			return err
+		}
+		return mb.Put(mk, raw)
 	})
 }
 
@@ -315,6 +451,138 @@ func (l *Ledger) QueryUsage(from, to time.Time) []Aggregate {
 		return out[i].Date < out[j].Date
 	})
 	return out
+}
+
+// QueryUsageWithModels returns key/day totals and model/day breakdown from one
+// Bolt snapshot. Model=="" denotes legacy totals that cannot be attributed safely.
+func (l *Ledger) QueryUsageWithModels(from, to time.Time) (totals, models []Aggregate) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	totals, models = []Aggregate{}, []Aggregate{}
+	if l.db == nil {
+		return
+	}
+	start, end := from.In(l.loc).Format("2006-01-02"), to.In(l.loc).Format("2006-01-02")
+	if start > end {
+		return
+	}
+	_ = l.db.View(func(tx *bolt.Tx) error {
+		for _, pair := range []struct {
+			bucket *bolt.Bucket
+			out    *[]Aggregate
+		}{{tx.Bucket(ledgerAggregates), &totals}, {tx.Bucket(ledgerModels), &models}} {
+			if pair.bucket == nil {
+				continue
+			}
+			if err := pair.bucket.ForEach(func(_, v []byte) error {
+				var a Aggregate
+				if err := json.Unmarshal(v, &a); err != nil {
+					return err
+				}
+				if a.Date >= start && a.Date <= end {
+					*pair.out = append(*pair.out, a)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	sortAggregates(totals, false)
+	sortAggregates(models, true)
+	return
+}
+
+func sortAggregates(rows []Aggregate, byModel bool) {
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Date != rows[j].Date {
+			return rows[i].Date < rows[j].Date
+		}
+		if rows[i].KeyID != rows[j].KeyID {
+			return rows[i].KeyID < rows[j].KeyID
+		}
+		if byModel {
+			return rows[i].Model < rows[j].Model
+		}
+		return false
+	})
+}
+
+// SeedKeyNames fills missing historical names without overwriting names already
+// recorded in aggregate rows. Callers may pass deleted-key tombstone metadata.
+func (l *Ledger) SeedKeyNames(names map[string]string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.db == nil {
+		return errors.New("meter: ledger closed")
+	}
+	return l.db.Update(func(tx *bolt.Tx) error {
+		for _, bucket := range []*bolt.Bucket{tx.Bucket(ledgerAggregates), tx.Bucket(ledgerModels)} {
+			if bucket == nil {
+				continue
+			}
+			var updates = make([]struct{ k, v []byte }, 0)
+			if err := bucket.ForEach(func(k, v []byte) error {
+				var a Aggregate
+				if err := json.Unmarshal(v, &a); err != nil {
+					return err
+				}
+				if a.KeyName == "" && names[a.KeyID] != "" {
+					a.KeyName = names[a.KeyID]
+					raw, err := json.Marshal(a)
+					if err != nil {
+						return err
+					}
+					updates = append(updates, struct{ k, v []byte }{append([]byte(nil), k...), raw})
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			for _, u := range updates {
+				if err := bucket.Put(u.k, u.v); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+// ClearUsage deletes displayed key and model aggregates only. Request logs and
+// lifetime quota counters are intentionally retained.
+func (l *Ledger) ClearUsage() (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.db == nil {
+		return 0, errors.New("meter: ledger closed")
+	}
+	n := 0
+	err := l.db.Update(func(tx *bolt.Tx) error {
+		for _, name := range [][]byte{ledgerAggregates, ledgerModels} {
+			b := tx.Bucket(name)
+			if b == nil {
+				continue
+			}
+			if err := b.ForEach(func(k, _ []byte) error {
+				if k != nil {
+					n++
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			c := b.Cursor()
+			for k, _ := c.First(); k != nil; k, _ = c.Next() {
+				if err := c.Delete(); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	return n, err
 }
 
 // QueryLogs returns newest-first rows with ID < before (or all rows when before=0).
@@ -499,7 +767,20 @@ func (l *Ledger) pruneLocked(now time.Time) error {
 				return err
 			}
 		}
-
+		mb := tx.Bucket(ledgerModels)
+		var expiredModels [][]byte
+		mc := mb.Cursor()
+		for k, _ := mc.First(); k != nil; k, _ = mc.Next() {
+			sep := bytes.IndexByte(k, 0)
+			if sep >= 0 && string(k[:sep]) < cutoff {
+				expiredModels = append(expiredModels, append([]byte(nil), k...))
+			}
+		}
+		for _, k := range expiredModels {
+			if err := mb.Delete(k); err != nil {
+				return err
+			}
+		}
 		return nil
 	})
 }

@@ -166,9 +166,9 @@ func (s *Server) key(w http.ResponseWriter, r *http.Request, p string) {
 		e := s.store.Update(func(d *config.Data) error {
 			for i := range d.Keys {
 				if d.Keys[i].ID == id && !d.Keys[i].Deleted {
-					d.Keys[i].Deleted = true
-					d.Keys[i].Enabled = false
-					d.Keys[i].Digest = ""
+					copy(d.Keys[i:], d.Keys[i+1:])
+					d.Keys[len(d.Keys)-1] = config.Key{}
+					d.Keys = d.Keys[:len(d.Keys)-1]
 					return nil
 				}
 			}
@@ -248,6 +248,19 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
 	to = time.Date(to.Year(), to.Month(), to.Day(), 23, 59, 59, 999999999, s.location)
 	s.json(w, 200, map[string]any{"rows": s.metrics.Usage(r.URL.Query().Get("key_id"), from, to), "from": from.Format("2006-01-02"), "to": to.Format("2006-01-02")})
 }
+func (s *Server) deleteUsage(w http.ResponseWriter) {
+	if s.metrics == nil {
+		s.fail(w, http.StatusServiceUnavailable, "用量统计不可用")
+		return
+	}
+	deleted, err := s.metrics.DeleteUsage()
+	if err != nil {
+		s.fail(w, http.StatusInternalServerError, "清理用量统计失败")
+		return
+	}
+	s.json(w, http.StatusOK, map[string]any{"ok": true, "deleted": deleted})
+}
+
 func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 	if s.metrics == nil {
 		s.json(w, 200, LogPage{Rows: []LogRecord{}})

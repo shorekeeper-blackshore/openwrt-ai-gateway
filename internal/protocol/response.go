@@ -16,6 +16,12 @@ type completion struct {
 // ConvertResponse translates a successful provider response. model overrides the
 // visible model on converted responses. Native responses retain their bytes.
 func ConvertResponse(from, to Protocol, body []byte, model string) ([]byte, Usage, error) {
+	return ConvertResponseWithSignatures(from, to, body, model, nil, "")
+}
+
+// ConvertResponseWithSignatures additionally remembers Gemini tool signatures
+// under the visible call IDs emitted in the converted response.
+func ConvertResponseWithSignatures(from, to Protocol, body []byte, model string, signatures *SignatureCache, scope string) ([]byte, Usage, error) {
 	if !valid(from) || !valid(to) {
 		return nil, Usage{}, invalid("unknown response protocol")
 	}
@@ -43,6 +49,13 @@ func ConvertResponse(from, to Protocol, body []byte, model string) ([]byte, Usag
 		return nil, usage, err
 	}
 	encoded, err := json.Marshal(out)
+	if err == nil && from == Gemini {
+		for _, block := range c.parts {
+			if block.kind == "call" {
+				signatures.Put(scope, block.id, text(block.native["thoughtSignature"]))
+			}
+		}
+	}
 	return encoded, usage, err
 }
 
@@ -136,6 +149,22 @@ func parseCompletion(p Protocol, root object) (completion, error) {
 			}
 		}
 		c.parts, err = parseParts(p, content)
+		// Keep signatures attached to their own calls, rather than relying on
+		// position/ID synthesis later in the conversion pipeline.
+		callIndex := 0
+		for _, entry := range content {
+			raw := obj(entry)
+			if obj(raw["functionCall"]) == nil {
+				continue
+			}
+			for callIndex < len(c.parts) && c.parts[callIndex].kind != "call" {
+				callIndex++
+			}
+			if callIndex < len(c.parts) {
+				c.parts[callIndex].native = object{"thoughtSignature": text(raw["thoughtSignature"])}
+				callIndex++
+			}
+		}
 		c.finish = geminiFinish(text(candidate["finishReason"]))
 	}
 	if err != nil {

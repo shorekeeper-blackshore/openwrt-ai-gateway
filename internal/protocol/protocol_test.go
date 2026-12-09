@@ -91,7 +91,7 @@ func TestCapabilitiesAndErrors(t *testing.T) {
 	if err := CheckCapabilities(info, []string{CapabilityStream}); !errors.As(err, &apiErr) || apiErr.Code != "unsupported_capability" {
 		t.Fatalf("capabilities error = %v", err)
 	}
-	if _, err := ConvertRequest(Chat, Gemini, body, RequestOptions{}); !errors.As(err, &apiErr) || apiErr.Code != "unsupported_feature" {
+	if _, err := ConvertRequest(Chat, Gemini, []byte(`{"messages":[{"role":"user","content":"hi"}],"n":2}`), RequestOptions{}); !errors.As(err, &apiErr) || apiErr.Code != "unsupported_feature" {
 		t.Fatalf("conversion error = %v", err)
 	}
 	native, err := ConvertRequest(Chat, Chat, body, RequestOptions{})

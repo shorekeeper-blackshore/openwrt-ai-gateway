@@ -63,6 +63,46 @@ func TestLedgerRetentionAndPersistence(t *testing.T) {
 	}
 }
 
+func TestModelUsageAndClearPreserveLogsAndLifetime(t *testing.T) {
+	ledger, err := OpenLedger(filepath.Join(t.TempDir(), "usage.db"), time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close()
+	now := time.Now().UTC()
+	for _, e := range []Entry{
+		{Time: now, KeyID: "k", KeyName: "current", Model: "m1", InputTokens: 2, TotalTokens: 2, UsageKnown: true},
+		{Time: now, KeyID: "k", KeyName: "current", Model: "m2", OutputTokens: 3, TotalTokens: 3, UsageKnown: true},
+	} {
+		if err := ledger.Add(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	totals, models := ledger.QueryUsageWithModels(now, now)
+	if len(totals) != 1 || totals[0].TotalTokens != 5 || totals[0].KeyName != "current" || len(models) != 2 {
+		t.Fatalf("snapshot totals=%+v models=%+v", totals, models)
+	}
+	if err := ledger.SeedKeyNames(map[string]string{"k": "replacement"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := ledger.QueryUsage(now, now)[0].KeyName; got != "current" {
+		t.Fatalf("seed overwrote known name: %q", got)
+	}
+	if n, err := ledger.ClearUsage(); err != nil || n != 3 {
+		t.Fatalf("ClearUsage=%d,%v", n, err)
+	}
+	if len(ledger.QueryUsage(now, now)) != 0 {
+		t.Fatal("usage remains after clear")
+	}
+	logs, err := ledger.QueryLogs("", 0, 10)
+	if err != nil || len(logs) != 2 {
+		t.Fatalf("logs lost by usage clear: %d %v", len(logs), err)
+	}
+	if got, err := ledger.LifetimeTokens("k"); err != nil || got != 5 {
+		t.Fatalf("lifetime after usage clear=%d,%v", got, err)
+	}
+}
+
 func TestLedgerLifetimeTokensMigrationAndRetention(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "usage.db")
 	now := time.Now()

@@ -87,6 +87,11 @@ dialog::backdrop { background:#13264088; }
 .model-choice-info small { color:var(--muted); font-weight:400; }
 .field small { display:block; margin-top:6px; color:var(--muted); }
 form .actions { justify-content:flex-end; margin-top:18px; }
+.reasoning-tabs { margin:2px 0 14px; }
+.reasoning-note { margin:7px 0; line-height:1.5; }
+.reasoning-tabs button { white-space:nowrap; }
+.usage-expand { border:0; padding:2px 4px; background:transparent; text-align:left; }
+.usage-expand:hover { background:#f0f6ff; }
 @media(max-width:980px) {
   .shell { grid-template-columns:190px minmax(0,1fr); }
   main { padding:24px; }
