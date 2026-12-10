@@ -146,6 +146,10 @@ func streamError(p Protocol, event string, root object) error {
 }
 
 func (s *streamWriter) updateUsage(p Protocol, data object) {
+	if p == AnthropicMessages {
+		s.usage = s.anthropicInput.merge(data, s.usage)
+		return
+	}
 	u := usageOf(p, data)
 	if u.InputTokens != 0 {
 		s.usage.InputTokens = u.InputTokens
@@ -153,14 +157,15 @@ func (s *streamWriter) updateUsage(p Protocol, data object) {
 	if u.OutputTokens != 0 {
 		s.usage.OutputTokens = u.OutputTokens
 	}
-	if u.CachedInputTokens != 0 {
+	if u.CachedInputKnown {
 		s.usage.CachedInputTokens = u.CachedInputTokens
+		s.usage.CachedInputKnown = true
 	}
 	if u.ReasoningTokens != 0 {
 		s.usage.ReasoningTokens = u.ReasoningTokens
 	}
 	if u.TotalTokens != 0 {
-		if p == AnthropicMessages || (u.InputTokens == 0 && s.usage.InputTokens != 0) {
+		if u.InputTokens == 0 && s.usage.InputTokens != 0 {
 			s.usage.TotalTokens = s.usage.InputTokens + s.usage.OutputTokens
 		} else {
 			s.usage.TotalTokens = u.TotalTokens

@@ -1,0 +1,10 @@
+.analysis-page { width: 100%; margin-inline: auto; }
+.analysis-page .page-header p { max-width: none; }
+#import-help { margin-bottom: 12px; }
+#log-files { width: auto; max-width: 100%; min-width: 0; }
+#status { margin-top: 12px; }
+#status[data-error] { color: var(--danger); }
+.analysis-summary { margin-bottom: 0; }
+.analysis-summary .metric { margin: 0; }
+.analysis-table-note { margin-bottom: 10px; }
+.analysis-summary-range { margin-bottom: 14px; overflow-wrap: anywhere; }

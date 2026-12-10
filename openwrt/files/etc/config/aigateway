@@ -5,3 +5,6 @@ config gateway 'main'
 	option admin_host '127.0.0.1'
 	option admin_port '8318'
 	option timezone 'Asia/Shanghai'
+	# Optional overrides for the console's log retention settings.
+	# option log_max_age_days '0'
+	# option log_max_bytes '1M'

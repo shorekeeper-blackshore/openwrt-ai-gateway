@@ -48,12 +48,6 @@ type Key struct {
 	TokenLimit int64      `json:"token_limit,omitempty"`
 }
 
-type Retention struct {
-	MaxAgeDays     int   `json:"max_age_days"`
-	MaxBytes       int64 `json:"max_bytes"`
-	ProtectMinutes int   `json:"protect_minutes"`
-}
-
 type Data struct {
 	Channels          []Channel                  `json:"channels"`
 	Models            []Model                    `json:"models"`
@@ -63,16 +57,17 @@ type Data struct {
 }
 
 type Store struct {
-	mu   sync.RWMutex
-	data Data
-	path string
+	mu        sync.RWMutex
+	data      Data
+	path      string
+	overrides Retention
 }
 
 func Open(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	s := &Store{path: filepath.Join(dir, "config.json"), data: Data{Channels: []Channel{}, Models: []Model{}, Keys: []Key{}, Retention: Retention{7, 1 << 20, 60}}}
+	s := &Store{path: filepath.Join(dir, "config.json"), data: Data{Channels: []Channel{}, Models: []Model{}, Keys: []Key{}, Retention: Retention{MaxAgeDays: 7, MaxBytes: 1 << 20}}}
 	b, err := os.ReadFile(s.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil
@@ -80,7 +75,15 @@ func Open(dir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(b, &s.data); err != nil {
+	stored := struct {
+		*Data
+		Retention RetentionInput `json:"retention"`
+	}{Data: &s.data}
+	if err := json.Unmarshal(b, &stored); err != nil {
+		return nil, err
+	}
+	s.data.Retention, err = stored.Retention.Parse(s.data.Retention, true)
+	if err != nil {
 		return nil, err
 	}
 	if err := s.data.Validate(); err != nil {
@@ -106,7 +109,9 @@ func clone(d Data) Data {
 func (s *Store) Snapshot() Data {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return clone(s.data)
+	d := clone(s.data)
+	d.Retention = s.effectiveRetention(d.Retention)
+	return d
 }
 
 func (s *Store) Update(fn func(*Data) error) error {
@@ -116,6 +121,11 @@ func (s *Store) Update(fn func(*Data) error) error {
 	if err := fn(&next); err != nil {
 		return err
 	}
+	return s.save(next)
+}
+
+// save persists next while the caller holds the store lock.
+func (s *Store) save(next Data) error {
 	if err := next.Validate(); err != nil {
 		return err
 	}
@@ -231,11 +241,7 @@ func (d Data) Validate() error {
 		}
 		keys[k.ID] = true
 	}
-	r := d.Retention
-	if r.MaxAgeDays < 0 || r.MaxAgeDays > 365 || r.MaxBytes < 0 || r.MaxBytes > 8<<20 || r.ProtectMinutes < 0 || r.ProtectMinutes > 1440 {
-		return errors.New("日志保留设置超出范围")
-	}
-	return nil
+	return d.Retention.Validate()
 }
 
 func checkURL(raw string, proxy bool) error {

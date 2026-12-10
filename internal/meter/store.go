@@ -3,6 +3,7 @@ package meter
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,7 @@ import (
 
 var (
 	ledgerLogs       = []byte("logs")
+	ledgerLogOrder   = []byte("logs-by-time")
 	ledgerAggregates = []byte("aggregates")
 	ledgerModels     = []byte("model-aggregates")
 	ledgerLifetime   = []byte("lifetime-tokens")
@@ -39,6 +41,8 @@ type Entry struct {
 	IP                  string        `json:"ip,omitempty"`
 	KeyID               string        `json:"key_id,omitempty"`
 	Model               string        `json:"model,omitempty"`
+	Channel             string        `json:"channel,omitempty"`
+	CachedInputTokens   *int64        `json:"cached_input_tokens,omitempty"`
 	Status              int           `json:"status,omitempty"`
 	InputTokens         int64         `json:"input_tokens"`
 	OutputTokens        int64         `json:"output_tokens"`
@@ -49,15 +53,32 @@ type Entry struct {
 
 // Aggregate reports totals for a key and local calendar date.
 type Aggregate struct {
-	Requests     uint64 `json:"requests"`
-	KeyID        string `json:"key_id"`
-	Date         string `json:"date"`
-	InputTokens  int64  `json:"input_tokens"`
-	OutputTokens int64  `json:"output_tokens"`
-	TotalTokens  int64  `json:"total_tokens"`
-	UnknownUsage uint64 `json:"unknown_usage"`
-	KeyName      string `json:"key_name,omitempty"`
-	Model        string `json:"model,omitempty"`
+	Requests                 uint64 `json:"requests"`
+	KeyID                    string `json:"key_id"`
+	Date                     string `json:"date"`
+	InputTokens              int64  `json:"input_tokens"`
+	OutputTokens             int64  `json:"output_tokens"`
+	TotalTokens              int64  `json:"total_tokens"`
+	UnknownUsage             uint64 `json:"unknown_usage"`
+	KeyName                  string `json:"key_name,omitempty"`
+	Model                    string `json:"model,omitempty"`
+	CachedInputTokens        *int64 `json:"cached_input_tokens,omitempty"`
+	CacheEligibleInputTokens *int64 `json:"cache_eligible_input_tokens,omitempty"`
+}
+
+// addCacheUsage counts input only from requests with measured cache telemetry.
+func (a *Aggregate) addCacheUsage(e Entry) {
+	if e.CachedInputTokens == nil {
+		return
+	}
+	cached, eligible := *e.CachedInputTokens, e.InputTokens
+	if a.CachedInputTokens != nil {
+		cached = saturatingTokenSum(*a.CachedInputTokens, cached)
+	}
+	if a.CacheEligibleInputTokens != nil {
+		eligible = saturatingTokenSum(*a.CacheEligibleInputTokens, eligible)
+	}
+	a.CachedInputTokens, a.CacheEligibleInputTokens = &cached, &eligible
 }
 
 // LogEntry associates a stable monotonically increasing ID with a request.
@@ -66,12 +87,11 @@ type LogEntry struct {
 	Entry Entry  `json:"entry"`
 }
 
-// Policy bounds log bytes and their age. The newest ProtectRecent duration is
-// exempt from size pruning. Aggregates are retained independently.
+// Policy bounds logical log bytes and optionally their age. A zero MaxAge
+// disables age pruning. Aggregates are retained independently.
 type Policy struct {
-	MaxBytes      int64
-	MaxAge        time.Duration
-	ProtectRecent time.Duration
+	MaxBytes int64
+	MaxAge   time.Duration
 }
 
 // Ledger is a transactional BoltDB-backed meter. Multiple Ledger instances
@@ -104,7 +124,7 @@ func OpenLedger(path string, loc *time.Location) (*Ledger, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &Ledger{db: db, loc: loc, policy: Policy{MaxBytes: ledgerDefaultBytes, MaxAge: ledgerDefaultAge, ProtectRecent: 5 * time.Minute}}
+	l := &Ledger{db: db, loc: loc, policy: Policy{MaxBytes: ledgerDefaultBytes, MaxAge: ledgerDefaultAge}}
 	err = db.Update(func(tx *bolt.Tx) error {
 		for _, name := range [][]byte{ledgerLogs, ledgerAggregates, ledgerMeta} {
 			if _, e := tx.CreateBucketIfNotExists(name); e != nil {
@@ -142,6 +162,24 @@ func OpenLedger(path string, loc *time.Location) (*Ledger, error) {
 				return err
 			}
 		}
+		if err := ensureLogExportSource(tx.Bucket(ledgerMeta)); err != nil {
+			return err
+		}
+		if tx.Bucket(ledgerLogOrder) == nil {
+			order, err := tx.CreateBucket(ledgerLogOrder)
+			if err != nil {
+				return err
+			}
+			if err := tx.Bucket(ledgerLogs).ForEach(func(k, raw []byte) error {
+				var row LogEntry
+				if err := json.Unmarshal(raw, &row); err != nil {
+					return err
+				}
+				return order.Put(logOrderKey(row.Entry.Time, k), nil)
+			}); err != nil {
+				return err
+			}
+		}
 		if tx.Bucket(ledgerMeta).Get(ledgerSequence) == nil {
 			if err := tx.Bucket(ledgerMeta).Put(ledgerSequence, make([]byte, 8)); err != nil {
 				return err
@@ -165,6 +203,15 @@ func OpenLedger(path string, loc *time.Location) (*Ledger, error) {
 
 func logKey(id uint64) []byte              { k := make([]byte, 8); binary.BigEndian.PutUint64(k, id); return k }
 func aggregateKey(date, key string) []byte { return []byte(date + "\x00" + key) }
+
+// Order by signed Unix seconds, fractional seconds, then the monotonic log ID.
+func logOrderKey(t time.Time, id []byte) []byte {
+	key := make([]byte, 20)
+	binary.BigEndian.PutUint64(key, uint64(t.Unix())^(1<<63))
+	binary.BigEndian.PutUint32(key[8:], uint32(t.Nanosecond()))
+	copy(key[12:], id)
+	return key
+}
 func modelAggregateKey(date, key, model string) []byte {
 	return []byte(date + "\x00" + key + "\x00" + model)
 }
@@ -312,6 +359,9 @@ func (l *Ledger) Add(e Entry) error {
 	if e.TotalTokens == 0 {
 		e.TotalTokens = saturatingTokenSum(e.InputTokens, e.OutputTokens)
 	}
+	if e.CachedInputTokens != nil && (!e.UsageKnown || *e.CachedInputTokens < 0 || *e.CachedInputTokens > e.InputTokens) {
+		e.CachedInputTokens = nil
+	}
 	return l.db.Update(func(tx *bolt.Tx) error {
 		meta := tx.Bucket(ledgerMeta)
 		seq := binary.BigEndian.Uint64(meta.Get(ledgerSequence))
@@ -326,19 +376,24 @@ func (l *Ledger) Add(e Entry) error {
 		}
 		size := binary.BigEndian.Uint64(meta.Get(ledgerLogBytes))
 		logs := tx.Bucket(ledgerLogs)
-		nextSize := size + uint64(8+len(raw))
-		// With protected recent logs, allow an overflow window while imposing an independent disk budget.
-		hardBudget := uint64(l.policy.MaxBytes) + (1 << 20)
-		if nextSize <= hardBudget {
-			if err = logs.Put(logKey(seq), raw); err != nil {
+		id := logKey(seq)
+		rowSize := uint64(len(id) + len(raw))
+		now := time.Now()
+		// An oversized row cannot fit alone. Preserve existing rows and still count usage.
+		if rowSize <= uint64(l.policy.MaxBytes) && (l.policy.MaxAge == 0 || !e.Time.Before(now.Add(-l.policy.MaxAge))) {
+			if err := logs.Put(id, raw); err != nil {
 				return err
 			}
-			if err = meta.Put(ledgerSequence, logKey(seq)); err != nil {
+			if err := tx.Bucket(ledgerLogOrder).Put(logOrderKey(e.Time, id), nil); err != nil {
 				return err
 			}
-			if err = meta.Put(ledgerLogBytes, logKey(nextSize)); err != nil {
-				return err
-			}
+			size += rowSize
+		}
+		if err := meta.Put(ledgerSequence, id); err != nil {
+			return err
+		}
+		if err := trimLogs(tx, size, l.policy, now); err != nil {
+			return err
 		}
 		date := e.Time.In(l.loc).Format("2006-01-02")
 		b := tx.Bucket(ledgerAggregates)
@@ -357,6 +412,7 @@ func (l *Ledger) Add(e Entry) error {
 			a.InputTokens = saturatingTokenSum(a.InputTokens, e.InputTokens)
 			a.OutputTokens = saturatingTokenSum(a.OutputTokens, e.OutputTokens)
 			a.TotalTokens = saturatingTokenSum(a.TotalTokens, e.TotalTokens)
+			a.addCacheUsage(e)
 			if err := addLifetimeTokens(tx.Bucket(ledgerLifetime), aggregateKey("", e.KeyID), e.TotalTokens); err != nil {
 				return err
 			}
@@ -392,6 +448,7 @@ func (l *Ledger) Add(e Entry) error {
 			ma.InputTokens = saturatingTokenSum(ma.InputTokens, e.InputTokens)
 			ma.OutputTokens = saturatingTokenSum(ma.OutputTokens, e.OutputTokens)
 			ma.TotalTokens = saturatingTokenSum(ma.TotalTokens, e.TotalTokens)
+			ma.addCacheUsage(e)
 		} else {
 			ma.UnknownUsage++
 		}
@@ -588,48 +645,62 @@ func (l *Ledger) ClearUsage() (int, error) {
 // QueryLogs returns newest-first rows with ID < before (or all rows when before=0).
 // A nonempty keyID filters the result. The cursor is a stable numeric ID.
 func (l *Ledger) QueryLogs(keyID string, before uint64, limit int) ([]LogEntry, error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	return l.QueryFilteredLogs(context.Background(), keyID, "", "", before, limit)
+}
+
+// QueryFilteredLogs applies exact filters before taking the page limit. Scan in
+// batches so sparse filters do not hold up request recording for the whole scan.
+func (l *Ledger) QueryFilteredLogs(ctx context.Context, keyID, model, channel string, before uint64, limit int) ([]LogEntry, error) {
+	const scanBatch = 512
 	out := []LogEntry{}
-	if l.db == nil {
-		return out, errors.New("meter: ledger closed")
-	}
-	if limit <= 0 {
-		return out, nil
-	}
-	err := l.db.View(func(tx *bolt.Tx) error {
-		c := tx.Bucket(ledgerLogs).Cursor()
-		k, v := c.Last()
-		if before > 0 {
-			k, v = c.Seek(logKey(before))
-			if k == nil {
-				k, v = c.Last()
-			} else {
-				k, v = c.Prev()
+	for len(out) < limit {
+		var more bool
+		err := l.viewLogs(ctx, func(tx *bolt.Tx) error {
+			c := tx.Bucket(ledgerLogs).Cursor()
+			k, v := c.Last()
+			if before > 0 {
+				k, v = c.Seek(logKey(before))
+				if k == nil {
+					k, v = c.Last()
+				} else {
+					k, v = c.Prev()
+				}
 			}
+			scanned := 0
+			for ; k != nil; k, v = c.Prev() {
+				if scanned == scanBatch {
+					more = true
+					break
+				}
+				scanned++
+				if len(k) != 8 {
+					return errors.New("meter: invalid log key")
+				}
+				before = binary.BigEndian.Uint64(k)
+				var row LogEntry
+				if err := json.Unmarshal(v, &row); err != nil {
+					return err
+				}
+				if row.ID != before || before == 0 {
+					return errors.New("meter: mismatched log ID")
+				}
+				if (keyID != "" && row.Entry.KeyID != keyID) ||
+					(model != "" && row.Entry.Model != model) ||
+					(channel != "" && row.Entry.Channel != channel) {
+					continue
+				}
+				out = append(out, row)
+				if len(out) == limit {
+					break
+				}
+			}
+			return nil
+		})
+		if err != nil || !more {
+			return out, err
 		}
-		for ; k != nil; k, v = c.Prev() {
-			if len(k) != 8 {
-				continue
-			}
-			var row LogEntry
-			if err := json.Unmarshal(v, &row); err != nil {
-				return err
-			}
-			if before > 0 && row.ID >= before {
-				continue
-			}
-			if keyID != "" && row.Entry.KeyID != keyID {
-				continue
-			}
-			out = append(out, row)
-			if len(out) >= limit {
-				break
-			}
-		}
-		return nil
-	})
-	return out, err
+	}
+	return out, nil
 }
 
 // ClearLogs removes request metadata older than before without changing usage aggregates.
@@ -641,36 +712,20 @@ func (l *Ledger) ClearLogs(before time.Time) (int, error) {
 	}
 	n := 0
 	err := l.db.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket(ledgerLogs)
-		meta := tx.Bucket(ledgerMeta)
-		size := binary.BigEndian.Uint64(meta.Get(ledgerLogBytes))
-		var ids []uint64
-		if err := b.ForEach(func(k, v []byte) error {
-			var row LogEntry
-			if err := json.Unmarshal(v, &row); err != nil {
-				return err
-			}
-			if before.IsZero() || row.Entry.Time.Before(before) {
-				ids = append(ids, row.ID)
-				size -= uint64(len(k) + len(v))
-			}
-			return nil
-		}); err != nil {
-			return err
+		var cutoff []byte
+		var maxSize uint64
+		if !before.IsZero() {
+			cutoff = logOrderKey(before, nil)
+			maxSize = math.MaxUint64
 		}
-		for _, id := range ids {
-			if err := b.Delete(logKey(id)); err != nil {
-				return err
-			}
-		}
-		n = len(ids)
-
-		return meta.Put(ledgerLogBytes, logKey(size))
+		var err error
+		n, err = deleteOldestLogs(tx, logBytes(tx), cutoff, maxSize)
+		return err
 	})
 	return n, err
 }
 
-// SetPolicy replaces retention policy; nonpositive limits select safe defaults.
+// SetPolicy applies retention immediately and keeps the old policy if pruning fails.
 func (l *Ledger) SetPolicy(p Policy) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -683,11 +738,11 @@ func (l *Ledger) SetPolicy(p Policy) error {
 	if p.MaxAge < 0 {
 		return fmt.Errorf("meter: negative max age")
 	}
-	if p.ProtectRecent < 0 {
-		return fmt.Errorf("meter: negative protected duration")
+	if err := l.pruneLocked(time.Now(), p); err != nil {
+		return err
 	}
 	l.policy = p
-	return l.pruneLocked(time.Now())
+	return nil
 }
 
 // Prune applies age, logical log-byte budget and 400-day aggregate retention.
@@ -697,63 +752,58 @@ func (l *Ledger) Prune() error {
 	if l.db == nil {
 		return errors.New("meter: ledger closed")
 	}
-	return l.pruneLocked(time.Now())
+	return l.pruneLocked(time.Now(), l.policy)
 }
 
-func (l *Ledger) pruneLocked(now time.Time) error {
+func logBytes(tx *bolt.Tx) uint64 {
+	return binary.BigEndian.Uint64(tx.Bucket(ledgerMeta).Get(ledgerLogBytes))
+}
+
+func trimLogs(tx *bolt.Tx, size uint64, policy Policy, now time.Time) error {
+	var cutoff []byte
+	if policy.MaxAge > 0 {
+		cutoff = logOrderKey(now.Add(-policy.MaxAge), nil)
+	}
+	_, err := deleteOldestLogs(tx, size, cutoff, uint64(policy.MaxBytes))
+	return err
+}
+
+// With a maxSize larger than any ledger, only rows before cutoff are deleted.
+func deleteOldestLogs(tx *bolt.Tx, size uint64, cutoff []byte, maxSize uint64) (int, error) {
+	logs := tx.Bucket(ledgerLogs)
+	order := tx.Bucket(ledgerLogOrder)
+	cursor := order.Cursor()
+	n := 0
+	for key, _ := cursor.First(); key != nil; key, _ = cursor.First() {
+		if size <= maxSize && (cutoff == nil || bytes.Compare(key, cutoff) >= 0) {
+			break
+		}
+		id := key[12:]
+		raw := logs.Get(id)
+		if raw == nil || uint64(len(id)+len(raw)) > size {
+			return 0, errors.New("meter: inconsistent log index or byte count")
+		}
+		size -= uint64(len(id) + len(raw))
+		if err := logs.Delete(id); err != nil {
+			return 0, err
+		}
+		if err := cursor.Delete(); err != nil {
+			return 0, err
+		}
+		n++
+	}
+	if size != logBytes(tx) {
+		if err := tx.Bucket(ledgerMeta).Put(ledgerLogBytes, logKey(size)); err != nil {
+			return 0, err
+		}
+	}
+	return n, nil
+}
+
+func (l *Ledger) pruneLocked(now time.Time, policy Policy) error {
 	return l.db.Update(func(tx *bolt.Tx) error {
-		logs := tx.Bucket(ledgerLogs)
-		type candidate struct {
-			k    []byte
-			row  LogEntry
-			size int
-		}
-		rows := []candidate{}
-		total := int64(0)
-		c := logs.Cursor()
-		for k, v := c.First(); k != nil; k, v = c.Next() {
-			var row LogEntry
-			if err := json.Unmarshal(v, &row); err != nil {
-				return err
-			}
-			cp := append([]byte(nil), k...)
-			rows = append(rows, candidate{cp, row, len(v) + len(k)})
-			total += int64(len(v) + len(k))
-		}
-		sort.Slice(rows, func(i, j int) bool {
-			if rows[i].row.Entry.Time.Equal(rows[j].row.Entry.Time) {
-				return binary.BigEndian.Uint64(rows[i].k) < binary.BigEndian.Uint64(rows[j].k)
-			}
-			return rows[i].row.Entry.Time.Before(rows[j].row.Entry.Time)
-		})
-		protectedAfter := now.Add(-l.policy.ProtectRecent)
-		doomed := map[string]bool{}
-		for _, r := range rows {
-			if l.policy.MaxAge > 0 && r.row.Entry.Time.Before(now.Add(-l.policy.MaxAge)) {
-				doomed[string(r.k)] = true
-				total -= int64(r.size)
-			}
-		}
-		for _, r := range rows {
-			if total <= l.policy.MaxBytes {
-				break
-			}
-			if doomed[string(r.k)] || !r.row.Entry.Time.Before(protectedAfter) {
-				continue
-			}
-			doomed[string(r.k)] = true
-			total -= int64(r.size)
-		}
-		for k := range doomed {
-			if err := logs.Delete([]byte(k)); err != nil {
-				return err
-			}
-		}
-		meta := tx.Bucket(ledgerMeta)
-		if uint64(total) != binary.BigEndian.Uint64(meta.Get(ledgerLogBytes)) {
-			if err := meta.Put(ledgerLogBytes, logKey(uint64(total))); err != nil {
-				return err
-			}
+		if err := trimLogs(tx, logBytes(tx), policy, now); err != nil {
+			return err
 		}
 		cutoff := now.In(l.loc).AddDate(0, 0, -ledgerHistoryDays).Format("2006-01-02")
 		ag := tx.Bucket(ledgerAggregates)

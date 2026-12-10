@@ -21,3 +21,5 @@ The package is written to `openwrt/dist/`. The builder accepts `--version`, `--o
 Set and confirm the management password, then enable the gateway and choose **Save & Apply**. The API uses port `8317` and management uses port `8318` by default. Both listeners start on router loopback. Set a listener to a trusted LAN address to reach it directly from other devices. The management listener uses HTTPS when both certificate and private key paths are provided. The package adds no firewall rules.
 
 The bind settings and time zone are saved in `/etc/config/aigateway`. The daemon stores its private state in `/etc/aigateway`. Password changes take effect immediately and invalidate existing gateway administration sessions.
+
+The optional LuCI log age and size fields override their corresponding console settings. Leave those LuCI fields blank to inherit the console values. Set the LuCI age to `0` to disable age-based pruning.

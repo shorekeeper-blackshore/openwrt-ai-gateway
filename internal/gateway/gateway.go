@@ -25,6 +25,8 @@ const maxResponse = 8 << 20
 type Record struct {
 	Time                                   time.Time
 	IP, KeyID, KeyName, Model, Protocol    string
+	Channel                                string
+	CachedInputTokens                      *int64
 	DownstreamReasoning, UpstreamReasoning string
 	Status                                 int
 	Input, Output, Total                   int64
@@ -213,7 +215,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ip = r.RemoteAddr
 	}
 	var usage protocol.Usage
-	var downstreamReasoning, upstreamReasoning string
+	var downstreamReasoning, upstreamReasoning, channel string
 	known := false
 	defer func() {
 		if quotaSlot {
@@ -222,7 +224,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.record == nil {
 			return
 		}
-		if err := h.record(Record{Time: start, IP: ip, KeyID: key.ID, KeyName: key.Name, Model: model, Protocol: string(p), DownstreamReasoning: downstreamReasoning, UpstreamReasoning: upstreamReasoning, Status: status, Input: usage.InputTokens, Output: usage.OutputTokens, Total: usage.TotalTokens, Known: known, Duration: time.Since(start)}); err != nil {
+		if err := h.record(Record{
+			Time: start, IP: ip, KeyID: key.ID, KeyName: key.Name, Model: model, Protocol: string(p),
+			Channel: channel, CachedInputTokens: usage.ReportedCachedInput(),
+			DownstreamReasoning: downstreamReasoning, UpstreamReasoning: upstreamReasoning,
+			Status: status, Input: usage.InputTokens, Output: usage.OutputTokens, Total: usage.TotalTokens,
+			Known: known, Duration: time.Since(start),
+		}); err != nil {
 			log.Printf("request meter: %v", err)
 		}
 	}()
@@ -386,6 +394,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	upstreamReasoning = convertedReasoning
+	channel = strings.TrimSpace(c.Name)
+	if channel == "" {
+		channel = c.ID
+	}
 	resp, err := h.client(c.ProxyURL).Do(req)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {

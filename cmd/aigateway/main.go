@@ -117,6 +117,8 @@ func serve(args []string) error {
 	passwordFile := fs.String("admin-password-file", "", "password file, defaults to config-dir/admin.hash")
 	certFile := fs.String("admin-cert", "", "optional admin HTTPS certificate")
 	keyFile := fs.String("admin-key", "", "optional admin HTTPS key")
+	logDays := fs.String("log-max-age-days", "", "override console log age limit in days (0 disables age pruning)")
+	logBytes := fs.String("log-max-bytes", "", "override console log size limit (bytes, optional K/M/G suffix)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -126,12 +128,33 @@ func serve(args []string) error {
 	if *passwordFile == "" {
 		*passwordFile = filepath.Join(*dir, "admin.hash")
 	}
+	var overrides config.Retention
+	var overrideErr error
+	fs.Visit(func(f *flag.Flag) {
+		if overrideErr != nil {
+			return
+		}
+		switch f.Name {
+		case "log-max-age-days":
+			overrides.AgeManaged = true
+			overrides.MaxAgeDays, overrideErr = config.ParseRetentionDays(*logDays)
+		case "log-max-bytes":
+			overrides.SizeManaged = true
+			overrides.MaxBytes, overrideErr = config.ParseRetentionBytes(*logBytes)
+		}
+	})
+	if overrideErr != nil {
+		return overrideErr
+	}
 	loc, err := time.LoadLocation(*timezone)
 	if err != nil {
 		return err
 	}
 	store, err := config.Open(*dir)
 	if err != nil {
+		return err
+	}
+	if err := store.SetRetentionOverrides(overrides); err != nil {
 		return err
 	}
 	ledger, err := meter.OpenLedger(filepath.Join(*dir, "usage.db"), loc)

@@ -71,7 +71,7 @@ func TestGatewayProtocolMatrix(t *testing.T) {
 					if rec.Code != 200 || !strings.Contains(rec.Body.String(), "ok") {
 						t.Fatalf("gateway response %d: %s", rec.Code, rec.Body.String())
 					}
-					if len(records) != 1 || records[0].Total != 5 || !records[0].Known || records[0].KeyName != "Test" {
+					if len(records) != 1 || records[0].Total != 5 || !records[0].Known || records[0].KeyName != "Test" || records[0].Channel != "Test" || records[0].CachedInputTokens != nil {
 						t.Fatalf("usage %#v", records)
 					}
 					denied := httptest.NewRequest("POST", strings.ReplaceAll(downstream.path, "public", "hidden"), strings.NewReader(strings.ReplaceAll(downstream.request, "public", "hidden")))
@@ -80,6 +80,9 @@ func TestGatewayProtocolMatrix(t *testing.T) {
 					handler.ServeHTTP(denyRec, denied)
 					if denyRec.Code != http.StatusForbidden {
 						t.Fatalf("hidden model returned %d", denyRec.Code)
+					}
+					if len(records) != 2 || records[1].Channel != "" || records[1].CachedInputTokens != nil {
+						t.Fatalf("local rejection logged upstream metadata: %#v", records)
 					}
 				})
 			}

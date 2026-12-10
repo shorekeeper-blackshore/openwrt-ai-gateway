@@ -6,8 +6,10 @@
   <title>AI 网关管理</title>
   <meta name="theme-color" content="#132640">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">
-  <link rel="stylesheet" href="/style.css?v=1.0.0-1">
-  <script src="/app.js?v=1.0.0-1" defer></script>
+  <link rel="stylesheet" href="/style.css?v=1.1.0">
+  <link rel="stylesheet" href="/usage-shared.css?v=usage-unknown-last">
+  <script src="/usage-shared.js?v=usage-unknown-last" defer></script>
+  <script src="/app.js?v=1.1.0" defer></script>
 </head>
 <body>
   <section id="login" class="login-screen" aria-labelledby="login-title" hidden>
@@ -30,18 +32,22 @@
         <span class="brand-mark" aria-hidden="true">AI</span>
         <div>AI 网关<small>管理控制台</small></div>
       </div>
-      <nav id="nav" aria-label="管理导航">
-        <button type="button" data-page="dashboard" class="active">概览</button>
-        <button type="button" data-page="channels">上游渠道</button>
-        <button type="button" data-page="routes">模型路由</button>
-        <button type="button" data-page="reasoning">思考等级映射</button>
-        <button type="button" data-page="keys">下游密钥</button>
-        <button type="button" data-page="usage">用量统计</button>
-        <button type="button" data-page="logs">请求日志</button>
-        <button type="button" data-page="settings">设置</button>
-      </nav>
-      <button id="logout" class="logout" type="button">退出登录</button>
+      <button id="nav-toggle" class="nav-toggle" type="button" aria-expanded="false" aria-controls="sidebar-menu"><span aria-hidden="true">☰</span> 菜单</button>
+      <div id="sidebar-menu" class="sidebar-menu">
+        <nav id="nav" aria-label="管理导航">
+          <button type="button" data-page="dashboard" class="active">概览</button>
+          <button type="button" data-page="channels">上游渠道</button>
+          <button type="button" data-page="routes">模型路由</button>
+          <button type="button" data-page="reasoning">思考等级映射</button>
+          <button type="button" data-page="keys">下游密钥</button>
+          <button type="button" data-page="usage">用量统计</button>
+          <button type="button" data-page="logs">请求日志</button>
+          <button type="button" data-page="settings">设置</button>
+        </nav>
+        <button id="logout" class="logout" type="button">退出登录</button>
+      </div>
     </aside>
+    <div id="nav-backdrop" class="nav-backdrop" aria-hidden="true" hidden></div>
 
     <main aria-labelledby="page-title">
       <header class="page-header">

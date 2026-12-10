@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>AI 网关 · 离线日志分析</title>
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <link rel="stylesheet" href="style.css?v=usage-unknown-last">
+  <link rel="stylesheet" href="usage-shared.css?v=usage-unknown-last">
+  <link rel="stylesheet" href="analysis.css?v=usage-unknown-last">
+  <script src="usage-shared.js?v=usage-unknown-last" defer></script>
+  <script src="analysis.js?v=usage-unknown-last" defer></script>
+</head>
+<body>
+  <main class="analysis-page">
+    <header class="page-header">
+      <div>
+        <h1>离线日志分析</h1>
+        <p class="muted">从管理控制台的设置页下载日志，再选择一个或多个 NDJSON 文件。分析在浏览器内完成，数据会在清空或离开页面时移除。</p>
+      </div>
+    </header>
+    <section class="panel" aria-labelledby="import-title">
+      <div class="toolbar"><h2 id="import-title">导入日志</h2></div>
+      <p id="import-help" class="muted">可分多次选择文件。分析会合并各批文件并去除重叠记录。大文件会分段读取，处理可能需要一些时间。</p>
+      <div class="actions">
+        <input id="log-files" type="file" accept=".ndjson,.jsonl,application/x-ndjson" multiple autocomplete="off" aria-label="选择日志文件" aria-describedby="import-help">
+        <button id="clear" type="button">清空分析</button>
+      </div>
+      <p id="status" role="status">尚未导入日志。</p>
+    </section>
+    <section id="results" aria-label="分析结果" hidden></section>
+    <noscript>请启用 JavaScript 后使用离线分析。</noscript>
+  </main>
+</body>
+</html>

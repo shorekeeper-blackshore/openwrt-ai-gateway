@@ -24,6 +24,7 @@ port_valid() {
 
 start_service() {
 	local enabled api_host api_port admin_host admin_port timezone admin_cert admin_key
+	local log_max_age_days log_max_bytes
 	config_load aigateway
 	config_get_bool enabled main enabled 0
 	[ "$enabled" -eq 1 ] || return 0
@@ -35,6 +36,8 @@ start_service() {
 	config_get timezone main timezone Asia/Shanghai
 	config_get admin_cert main admin_cert
 	config_get admin_key main admin_key
+	config_get log_max_age_days main log_max_age_days
+	config_get log_max_bytes main log_max_bytes
 
 	if ! port_valid "$api_port" || ! port_valid "$admin_port"; then
 		logger -t aigateway 'API 端口和管理端口必须在 1 到 65535 之间'
@@ -58,6 +61,12 @@ start_service() {
 		--admin-password-file "$PASSWORD_FILE"
 	if [ -n "$admin_cert" ]; then
 		procd_append_param command --admin-cert "$admin_cert" --admin-key "$admin_key"
+	fi
+	if [ -n "$log_max_age_days" ]; then
+		procd_append_param command --log-max-age-days "$log_max_age_days"
+	fi
+	if [ -n "$log_max_bytes" ]; then
+		procd_append_param command --log-max-bytes "$log_max_bytes"
 	fi
 	procd_set_param stdout 1
 	procd_set_param stderr 1

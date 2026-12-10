@@ -12,12 +12,15 @@ const pages = {
   routes: ['模型路由', '管理公开模型与上游模型映射'],
   reasoning: ['思考等级映射', '按来源协议配置跨协议思考等级转换'],
   keys: ['下游密钥', '管理客户端访问权限与模型白名单'],
-  usage: ['用量统计', '按下游密钥查看请求及 Token 使用量'],
+  usage: ['用量统计', '按下游密钥和模型查看请求、Token 和缓存用量'],
   logs: ['请求日志', '查询请求记录'],
   settings: ['设置', '管理日志保留和数据清理']
 };
 const protocols = { chat:'OpenAI Chat', responses:'OpenAI Responses', anthropic:'Anthropic', gemini:'Gemini' };
-const state = { page:sessionStorage.getItem('admin-page') || 'dashboard', config:null, generation:0, period:'today', from:'', to:'', logKey:'', limit:50, cursors:[''], next:'', routes:{ query:'', page:1, size:20 }, reasoning:{ source:'', drafts:new Map(), pending:null }, expandedUsage:new Set() };
+const state = { page:sessionStorage.getItem('admin-page') || 'dashboard', config:null, generation:0, period:'today', from:'', to:'',
+  logKey:'', logModel:'', logChannel:'', logModels:[], logChannels:[], limit:50, cursors:[''],
+  routes:{ query:'', page:1, size:20 }, reasoning:{ source:'', drafts:new Map(), pending:null },
+  expandedUsage:{ key:new Set(), model:new Set() } };
 if (!Object.hasOwn(pages,state.page)) state.page='dashboard';
 const refreshPages = new Set(['dashboard','usage','logs']);
 let autoRefreshBusy = false;
@@ -26,26 +29,29 @@ let navigating = false;
 
 function canAutoRefresh() {
   return !$('app').hidden && !document.hidden && !$('editor').open && !$('discovery').open &&
-    !document.activeElement?.matches('input,select,textarea');
+    !bubbleVisible() && !document.activeElement?.matches('input,select,textarea,.token-number,.usage-expand');
 }
 const num = n => Number(n || 0).toLocaleString('zh-CN');
-const tokenNum = n => {
-  const value = Number(n || 0);
-  if (!Number.isFinite(value)) return '0';
-  const units = [[1e12,'T'],[1e9,'B'],[1e6,'M']];
-  const unit = units.find(([size]) => Math.abs(value) >= size);
-  return unit ? `${(value / unit[0]).toFixed(value / unit[0] >= 100 ? 0 : 1).replace(/\.0$/,'')}${unit[1]}` : num(value);
-};
+const { token:tokenNum, integer:tokenInteger, grouped:groupedInteger, percent:cachePercent, totals:usageTotals,
+  parseJSON:parseTokenResponse, usageTable, logFilters, logPage, hideBubble, bubbleVisible } = window.UsageDisplay;
 const path = (collection,id) => `/${collection}/${encodeURIComponent(id)}`;
 const defaultPublicModelID = (channelID,upstreamModelID) => `${channelID}-${upstreamModelID}`.replace(/[^a-zA-Z0-9_.:-]+/g,'-').slice(0,128);
 async function api(endpoint, method='GET', body) {
   const options = { method, credentials:'same-origin', cache:'no-store', headers:{ Accept:'application/json' } };
   if (method !== 'GET') {
     options.headers['Content-Type'] = 'application/json';
-    options.body = JSON.stringify(body ?? {});
+    if (typeof body?.token_limit === 'bigint') {
+      const { token_limit, ...fields } = body;
+      // Keep the server's JSON field numeric while preserving the full int64.
+      const json = JSON.stringify(fields);
+      options.body = `${json.slice(0,-1)}${json === '{}' ? '' : ','}"token_limit":${token_limit}}`;
+    } else {
+      options.body = JSON.stringify(body ?? {});
+    }
   }
   const response = await fetch('/api/admin' + endpoint, options);
-  const payload = await response.json().catch(() => ({}));
+  const hasTokenMetrics = method === 'GET' && /^\/(?:config|usage|logs)(?:\?|$)/.test(endpoint);
+  const payload = await (hasTokenMetrics ? response.text().then(parseTokenResponse) : response.json()).catch(() => ({}));
   if (!response.ok) {
     if (response.status === 401 && endpoint !== '/login') showLogin();
     throw new Error(payload.error || `请求失败 (${response.status})`);
@@ -57,6 +63,9 @@ function showLogin() {
   state.config = null;
   state.routes = { query:'', page:1, size:20 };
   state.reasoning = { source:'', drafts:new Map(), pending:null };
+  Object.assign(state,{logKey:'', logModel:'', logChannel:'', logModels:[], logChannels:[], cursors:['']});
+  hideBubble();
+  setMenuOpen(false);
   $('app').hidden = true;
   $('login').hidden = false;
   $('content').replaceChildren();
@@ -68,7 +77,7 @@ function showApp() {
   $('login').hidden = true;
   $('app').hidden = false;
   $('password').value = '';
-  navigate(state.page);
+  navigate(state.page,{refreshLogFilters:true});
   if (autoRefreshTimer) clearInterval(autoRefreshTimer);
   autoRefreshTimer = setInterval(()=>{
     if (navigating || autoRefreshBusy || !refreshPages.has(state.page) || !canAutoRefresh()) return;
@@ -140,6 +149,7 @@ function field(name,label,value='',opts={}) {
   if (input.type === 'checkbox') input.checked = Boolean(value); else input.value = value ?? '';
   input.required = !!opts.required; input.readOnly = !!opts.readOnly;
   if (opts.min != null) input.min = opts.min;
+  if (opts.placeholder) input.placeholder = opts.placeholder;
   if (opts.help) wrap.append(l,input,el('small',opts.help)); else wrap.append(l,input);
   return wrap;
 }
@@ -377,16 +387,20 @@ function keyEditor(row) {
   allModels.addEventListener('change',syncAllModels);
   syncAllModels();
   choices.append(el('small','勾选“允许访问所有模型”后，此密钥可访问当前及之后添加的所有模型；未勾选时仅允许所选模型，空白列表不开放模型。'));
+  const tokenLimit = field('token_limit','累计 Token 上限',r.token_limit || '',{help:'留空或填 0 表示不限。按上游返回的用量记账。'});
+  tokenLimit.querySelector('input').inputMode = 'numeric';
   editor(row ? '编辑下游密钥' : '新增下游密钥',[
     field('name','名称',r.name,{required:true}),
     field('expires_at','到期时间',localDateTime(r.expires_at),{type:'datetime-local',help:'按浏览器本地时间设置，留空表示长期有效。'}),
-    field('token_limit','累计 Token 上限',r.token_limit || '',{type:'number',min:0,help:'留空或填 0 表示不限。按上游返回的用量记账。'}),
+    tokenLimit,
     choices,field('enabled','启用',r.enabled ?? true,{type:'checkbox'})
   ],async () => {
     const models = Array.from($('editor-fields').querySelectorAll('input[name="allowed-model"]:checked'),c=>c.value);
     const expires = value('expires_at');
-    const limit = Number(value('token_limit') || 0);
-    if (!Number.isSafeInteger(limit) || limit < 0) throw new Error('累计 Token 上限须为非负整数。');
+    const limitInput = value('token_limit').trim() || '0';
+    if (!/^\d+$/.test(limitInput)) throw new Error('累计 Token 上限须为非负整数。');
+    const limit = BigInt(limitInput);
+    if (limit > 9_223_372_036_854_775_807n) throw new Error('累计 Token 上限不能超过 9223372036854775807。');
     const result = await api(row ? path('keys',r.id) : '/keys',row ? 'PUT' : 'POST',{
       name:value('name'),models,all_models:$('editor-form').elements.namedItem('all-models').checked,enabled:value('enabled'),
       expires_at:expires ? new Date(expires).toISOString() : null,
@@ -635,31 +649,54 @@ function reasoningPage(data) {
     }
   }
 }
-function metric(label,value,formatter=num) { const card=el('div',null,'metric'); card.append(el('span',label,'muted'),el('strong',formatter(value))); return card; }
-function usageTable(rows) {
-  const currentNames = new Map((state.config?.keys || []).map(key=>[key.id,key.name]));
-  const sorted = [...rows].sort((a,b)=>(currentNames.get(a.key_id)||a.key_name||a.key_id).localeCompare(currentNames.get(b.key_id)||b.key_name||b.key_id,'zh-CN'));
-  const output=[];
-  for (const r of sorted) {
-    const models=Array.isArray(r.models)?r.models:[];
-    const expanded=state.expandedUsage.has(r.key_id);
-    const toggle=button(`${expanded?'▾':'▸'} ${currentNames.get(r.key_id)||r.key_name||'已删除密钥'}`,()=>{expanded?state.expandedUsage.delete(r.key_id):state.expandedUsage.add(r.key_id);return navigate(state.page);});
-    toggle.className='usage-expand';
-    output.push([toggle,r.key_id,num(r.requests),tokenNum(r.input_tokens),tokenNum(r.output_tokens),tokenNum(r.total_tokens),num(r.unknown_requests)]);
-    if (expanded) {
-      if (!models.length) output.push([el('span','暂无模型明细（历史用量可能无法按模型还原）','muted'),'', '', '', '', '', '']);
-      else for (const m of models) output.push([el('span',`　└ ${m.model ? m.model : '未知模型/历史用量'}`,'muted'),' ',num(m.requests),tokenNum(m.input_tokens),tokenNum(m.output_tokens),tokenNum(m.total_tokens),num(m.unknown_requests)]);
+function metric(label,value,formatter=num) {
+  const card = el('div',null,'metric');
+  const display = el('strong');
+  display.append(formatter(value));
+  card.append(el('span',label,'muted'),display);
+  return card;
+}
+const unknownUsageModel = '未知模型';
+function usageGroups(rows, mode) {
+  const currentNames = new Map((state.config?.keys || []).map(key => [key.id,key.name]));
+  const keyName = row => currentNames.get(row.key_id) || row.key_name || '已删除密钥';
+  if (mode === 'key') return rows.map(row => ({
+    id:row.key_id, name:keyName(row), keyID:row.key_id, metrics:row,
+    children:(row.models || []).map(model => ({ id:model.model || '', name:model.model || unknownUsageModel, metrics:model }))
+  }));
+
+  const models = new Map();
+  for (const row of rows) {
+    // Legacy key totals may have no model attribution.
+    const breakdown = row.models?.length ? row.models : [row];
+    for (const metrics of breakdown) {
+      const model = metrics.model || '';
+      if (!models.has(model)) models.set(model, []);
+      models.get(model).push({ name:keyName(row), keyID:row.key_id, metrics });
     }
   }
-  return table(['密钥名称 / 模型','密钥 ID','请求','输入 Token','输出 Token','合计 Token','用量未知请求'],output);
+  return Array.from(models, ([model, children]) => ({
+    id:model, name:model || unknownUsageModel, metrics:usageTotals(children.map(child => child.metrics)), children
+  }));
 }
-function usageCards(rows) { const cards=el('div',null,'cards'); [['请求数','requests',num],['输入 Token','input_tokens',tokenNum],['输出 Token','output_tokens',tokenNum],['合计 Token','total_tokens',tokenNum],['未知用量请求','unknown_requests',num]].forEach(([label,key,formatter])=>cards.append(metric(label,rows.reduce((sum,r)=>sum+Number(r[key] || 0),0),formatter))); return cards; }
+function usageCards(rows) {
+  const cards = el('div',null,'cards');
+  const totals = usageTotals(rows);
+  cards.append(metric('请求数',totals.requests,groupedInteger),metric('输入 Token',totals.input_tokens,tokenNum),
+    metric('缓存命中',totals.cached_input_tokens,tokenNum),
+    metric('缓存命中率',cachePercent(totals.cached_input_tokens,totals.cache_eligible_input_tokens),String),
+    metric('输出 Token',totals.output_tokens,tokenNum),metric('合计 Token',totals.total_tokens,tokenNum),
+    metric('未知用量请求',totals.unknown_requests,groupedInteger));
+  return cards;
+}
 async function dashboard() {
   const rows=(await api('/usage?period=today')).rows || [];
   const cards=el('div',null,'cards'); const c=state.config;
   cards.append(metric('上游渠道',c.channels.length),metric('模型路由',c.models.length),metric('已启用密钥',c.keys.filter(k=>k.enabled).length));
-  const box=panel('今日密钥用量'); box.append(usageTable(rows));
-  const wrap=el('div'); wrap.dataset.refreshData=''; wrap.append(cards,usageCards(rows),box); return wrap;
+  const wrap = el('div');
+  wrap.dataset.refreshData = '';
+  wrap.append(cards,usageCards(rows),...usagePanels(rows));
+  return wrap;
 }
 async function usagePage() {
   const box=panel('用量查询'); const filters=el('div',null,'filters');
@@ -674,35 +711,69 @@ async function usagePage() {
   const wrap = el('div');
   const data = el('div');
   data.dataset.refreshData = '';
-  const details = panel('按密钥统计');
-  details.append(el('p', `${result.from || ''} — ${result.to || ''}`, 'muted'), usageTable(rows));
-  data.append(usageCards(rows), details);
-  wrap.append(box, data);
+  const periodLabel = `${result.from || ''} — ${result.to || ''}`;
+  data.append(usageCards(rows),...usagePanels(rows,periodLabel));
+  wrap.append(box,data);
   return wrap;
 }
-function reasoningLogLabel(value) {
-  if (value === 'unspecified') return '未指定';
-  if (value === 'unknown') return '未知';
-  return value || '—';
+function usagePanels(rows,periodLabel='') {
+  return [['key','按密钥统计'],['model','按模型统计']].map(([mode,title]) => {
+    const details = panel(title);
+    if (periodLabel) details.append(el('p',periodLabel,'muted'));
+    const groups = usageGroups(rows,mode).sort((a,b) => a.name.localeCompare(b.name,'zh-CN') || a.id.localeCompare(b.id,'zh-CN'));
+    details.append(usageTable(groups,mode,{expanded:state.expandedUsage[mode]}));
+    return details;
+  });
 }
-async function logsPage() {
-  const box=panel('日志列表'); const filters=el('div',null,'filters');
-  const key=select([['','全部密钥'],...state.config.keys.map(k=>[k.id,k.name || k.id])],state.logKey); key.setAttribute('aria-label','密钥筛选');
-  const size=select([['20','20 条/页'],['50','50 条/页'],['100','100 条/页']],String(state.limit)); size.setAttribute('aria-label','每页条数');
-  filters.append(key,size,button('筛选',()=>{state.logKey=key.value;state.limit=Number(size.value);state.cursors=[''];return navigate('logs');},'primary')); box.append(filters);
-  const query=new URLSearchParams({limit:state.limit}); if(state.logKey)query.set('key_id',state.logKey); if(state.cursors.at(-1))query.set('before',state.cursors.at(-1));
-  const result=await api('/logs?'+query); const nextCursor=result.next_before || '';
+async function logsPage(includeFilters=false) {
+  const generation = state.generation;
+  const query = new URLSearchParams({limit:state.limit});
+  const params = { key_id:state.logKey, model:state.logModel, channel:state.logChannel, before:state.cursors.at(-1) };
+  for (const [key,value] of Object.entries(params)) if (value) query.set(key,value);
+  if (includeFilters) query.set('include_filters','1');
+  const result = await api('/logs?'+query);
+  if (includeFilters && generation === state.generation) {
+    state.logModels = result.models || [];
+    state.logChannels = result.channels || [];
+  }
+
+  const box = panel('请求日志');
+  box.append(logFilters({
+    keys:(state.config?.keys || []).map(k => [k.id,k.name || k.id]),
+    models:state.logModels.map(name => [name,name]),
+    channels:state.logChannels.map(name => [name,name]),
+    key:state.logKey,
+    model:state.logModel,
+    channel:state.logChannel,
+    limit:state.limit,
+    onApply({key,model,channel,limit}) {
+      Object.assign(state,{logKey:key, logModel:model, logChannel:channel, limit:Number(limit), cursors:['']});
+      return navigate('logs');
+    }
+  }));
+
   const data = el('div');
   data.dataset.refreshData = '';
-  data.append(el('p',`日志存储：${num(result.bytes)} 字节`,'muted'));
-  data.append(table(['时间','IP','密钥','模型','协议','下游思考等级','上游思考等级','状态','输入 Token','输出 Token','合计 Token','耗时(ms)'],(result.rows || []).map(r=>[r.time,r.ip,r.key_name || r.key_id,r.model,reasoningProtocols[r.protocol] || protocols[r.protocol] || r.protocol,reasoningLogLabel(r.downstream_reasoning),reasoningLogLabel(r.upstream_reasoning),r.status,r.usage_known?tokenNum(r.input_tokens):'未知',r.usage_known?tokenNum(r.output_tokens):'未知',r.usage_known?tokenNum(r.total_tokens):'未知',num(r.duration_ms)])));
-  const pagination=el('div',null,'pagination');
-  const prev=button('上一页',()=>{state.cursors.pop();return navigate('logs');}); prev.disabled=state.cursors.length<=1;
-  const next=button('下一页',()=>{state.cursors.push(nextCursor);return navigate('logs');}); next.disabled=!nextCursor;
-  pagination.append(prev,el('span',`第 ${state.cursors.length} 页`),next); data.append(pagination); box.append(data); return box;
+  const nextCursor = result.next_before || '';
+  data.append(el('p',`日志存储：${num(result.bytes)} 字节`,'muted'),logPage({
+    rows:result.rows || [],
+    page:state.cursors.length,
+    hasPrevious:state.cursors.length > 1,
+    hasNext:Boolean(nextCursor),
+    onPrevious() {
+      state.cursors.pop();
+      return navigate('logs');
+    },
+    onNext() {
+      state.cursors.push(nextCursor);
+      return navigate('logs');
+    }
+  }));
+  box.append(data);
+  return box;
 }
 function clearLogs(){
-  editor('清理日志',[field('before','清理此时间之前的记录（可选）','',{type:'datetime-local',help:'留空将请求清理全部日志，近期保护策略仍由服务端执行。'})],async()=>{
+  editor('清理日志',[field('before','清理此时间之前的记录（可选）','',{type:'datetime-local',help:'留空将清理全部请求日志。'})],async()=>{
     const before=value('before'); if(!confirm('确定清理日志？此操作不可撤销。')) throw new Error('已取消清理');
     const query=before ? '?'+new URLSearchParams({before:new Date(before).toISOString()}) : '';
     await api('/logs'+query,'DELETE'); state.cursors=[''];
@@ -710,18 +781,68 @@ function clearLogs(){
 }
 function settingsPage(){
   const box=panel('自动清理'); const f=el('form'); const r=state.config.retention || {};
-  f.append(field('max_age_days','最长保留天数',r.max_age_days,{type:'number',min:0,required:true}),field('max_bytes','最大存储字节数',r.max_bytes,{type:'number',min:0,required:true}),field('protect_minutes','近期保护分钟数',r.protect_minutes,{type:'number',min:0,required:true}));
-  const submit=el('button','保存设置','primary'); submit.type='submit'; f.append(submit);
-  f.addEventListener('submit',async e=>{e.preventDefault(); submit.disabled=true; try{const payload=Object.fromEntries(['max_age_days','max_bytes','protect_minutes'].map(k=>[k,Number(f.elements.namedItem(k).value)])); await api('/retention','PUT',payload);await navigate('settings');notice('设置已保存');} catch(e){notice(e.message,true);} finally{submit.disabled=false;}}); box.append(f);
+  const managedHint = '此项由 LuCI 或服务启动参数管理。';
+  f.append(
+    field('max_age_days', '日志明细保留天数', r.max_age_days || '', {
+      type: 'number', min: 0, readOnly: r.age_managed,
+      placeholder: r.age_managed ? '' : '填写 1 到 365，留空或填 0 关闭按天数清理。',
+      help: r.age_managed ? `${r.max_age_days ? '' : '已关闭按天数清理。'}${managedHint}` : ''
+    }),
+    field('max_bytes', '日志明细存储上限', r.max_bytes, {
+      required: true, readOnly: r.size_managed,
+      placeholder: r.size_managed ? '' : '可加 1024 进制的 K、M、G 后缀，例如 1M',
+      help: r.size_managed ? managedHint : ''
+    })
+  );
+  if (!r.age_managed && f.elements.namedItem('max_age_days')) f.elements.namedItem('max_age_days').max = 365;
+  const submit = el('button', '保存设置', 'primary');
+  submit.type = 'submit';
+  if (!r.age_managed || !r.size_managed) f.append(submit);
+  f.addEventListener('submit', async e => {
+    e.preventDefault();
+    submit.disabled = true;
+    try {
+      const payload = {};
+      if (!r.age_managed) payload.max_age_days = f.elements.namedItem('max_age_days').value || null;
+      if (!r.size_managed) payload.max_bytes = f.elements.namedItem('max_bytes').value.trim();
+      await api('/retention', 'PUT', payload);
+      await navigate('settings');
+      notice('设置已保存');
+    } catch (e) {
+      notice(e.message, true);
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  box.append(f);
   const usage=panel('用量数据');
   usage.append(button('清除全部用量数据',async()=>{
     if(!confirm('确定清除全部用量统计数据？此操作不可撤销，且不会清理请求日志。')) return;
-    const result=await api('/usage','DELETE',{}); state.expandedUsage.clear(); await navigate('settings'); notice(`已清除 ${num(result.deleted || 0)} 条用量记录`);
+    const result=await api('/usage','DELETE',{});
+    state.expandedUsage.key.clear();
+    state.expandedUsage.model.clear();
+    await navigate('settings');
+    notice(`已清除 ${num(result.deleted || 0)} 条用量记录`);
   },'danger'));
   const logs = panel('请求日志');
   logs.append(button('清理日志', clearLogs, 'danger'));
+  const tools = panel('日志导出与分析');
+  const download = button('下载当前保留日志', () => {
+    const link = el('a');
+    link.href = '/api/admin/logs/export';
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.click();
+  }, 'primary');
+  const analysis = el('a', '打开离线日志分析');
+  analysis.href = '/analysis.html';
+  analysis.target = '_blank';
+  analysis.rel = 'noopener noreferrer';
+  const links = el('div', null, 'actions');
+  links.append(download, analysis);
+  tools.append(links);
   const wrap = el('div');
-  wrap.append(box, usage, logs);
+  wrap.append(box, usage, logs, tools);
   return wrap;
 }
 async function refreshData() {
@@ -742,11 +863,13 @@ async function refreshData() {
   }
 }
 
-async function navigate(page){
+async function navigate(page,{refreshLogFilters=false}={}){
   navigating = true;
   if (!Object.hasOwn(pages,page)) page='dashboard';
+  const includeLogFilters = page === 'logs' && (refreshLogFilters || state.page !== 'logs');
   state.page=page; sessionStorage.setItem('admin-page',page);
   const generation=++state.generation; notice();
+  hideBubble();
   $('page-title').textContent=pages[page][0]; $('page-subtitle').textContent=pages[page][1];
   $('nav').querySelectorAll('button').forEach(b=>{b.classList.toggle('active',b.dataset.page===page);});
   $('content').replaceChildren(el('p','加载中…','muted'));
@@ -760,15 +883,42 @@ async function navigate(page){
       if (generation === state.generation) $('content').replaceChildren(reasoningPage(data));
       return;
     }
-    const node=await (page==='dashboard'?dashboard():page==='usage'?usagePage():page==='logs'?logsPage():page==='settings'?settingsPage():listPage(page));
+    const node=await (page==='dashboard'?dashboard():page==='usage'?usagePage():page==='logs'?logsPage(includeLogFilters):page==='settings'?settingsPage():listPage(page));
     if(generation===state.generation)$('content').replaceChildren(node);
   } catch(e){if(generation===state.generation){$('content').replaceChildren();notice(e.message,true);}}
   finally { if (generation === state.generation) navigating = false; }
 }
 $('login-form').addEventListener('submit',async e=>{e.preventDefault();const b=e.currentTarget.querySelector('button');b.disabled=true;$('login-error').textContent='';try{await api('/login','POST',{password:$('password').value});showApp();}catch(e){$('login-error').textContent=e.message;}finally{b.disabled=false;}});
 $('logout').addEventListener('click',async()=>{try{await api('/logout','POST');showLogin();}catch(e){notice(e.message,true);}});
-$('nav').addEventListener('click',e=>{const b=e.target.closest('button[data-page]');if(b)navigate(b.dataset.page);});
-$('refresh').addEventListener('click',()=>navigate(state.page));
+const mobileNav = window.matchMedia('(max-width:760px)');
+const navToggle = $('nav-toggle');
+const sidebarMenu = $('sidebar-menu');
+const navBackdrop = $('nav-backdrop');
+const isMenuOpen = () => navToggle.getAttribute('aria-expanded') === 'true';
+function setMenuOpen(open, restoreFocus=false) {
+  const expanded = open && mobileNav.matches;
+  navToggle.setAttribute('aria-expanded', String(expanded));
+  navBackdrop.hidden = !expanded;
+  if (restoreFocus && mobileNav.matches) navToggle.focus();
+}
+navToggle.addEventListener('click', () => setMenuOpen(!isMenuOpen()));
+navBackdrop.addEventListener('click', () => setMenuOpen(false, true));
+mobileNav.addEventListener('change', () => setMenuOpen(false, sidebarMenu.contains(document.activeElement)));
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape' || !isMenuOpen()) return;
+  e.preventDefault();
+  setMenuOpen(false, true);
+});
+document.addEventListener('focusin', e => {
+  if (isMenuOpen() && e.target !== navToggle && !sidebarMenu.contains(e.target)) setMenuOpen(false);
+});
+$('nav').addEventListener('click', e => {
+  const b = e.target.closest('button[data-page]');
+  if (!b) return;
+  if (isMenuOpen()) setMenuOpen(false, true);
+  navigate(b.dataset.page);
+});
+$('refresh').addEventListener('click',() => navigate(state.page,{refreshLogFilters:true}));
 $('close-editor').addEventListener('click',()=>$('editor').close()); $('cancel-editor').addEventListener('click',()=>$('editor').close());
 $('editor').addEventListener('close',()=>{$('editor-fields').replaceChildren();$('editor-form').querySelector('button[type=submit]').hidden=false;saveEditor=null;});
 $('editor-form').addEventListener('submit',async e=>{e.preventDefault();if(!saveEditor)return;const b=e.currentTarget.querySelector('button[type=submit]');b.disabled=true;try{const result=await saveEditor();$('editor').close();await navigate(state.page);notice('操作成功');if(result?.secret)showSecret(result.secret);}catch(e){$('editor-error').textContent=e.message;}finally{b.disabled=false;}});

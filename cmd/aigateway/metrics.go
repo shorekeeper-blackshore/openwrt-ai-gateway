@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
 	"log"
+	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -20,7 +23,12 @@ type metrics struct {
 func newMetrics(ledger *meter.Ledger, config *config.Store) *metrics { return &metrics{ledger, config} }
 
 func (m *metrics) record(r gateway.Record) error {
-	return m.ledger.Add(meter.Entry{Time: r.Time, IP: r.IP, KeyID: r.KeyID, KeyName: r.KeyName, Model: r.Model, Protocol: r.Protocol, DownstreamReasoning: r.DownstreamReasoning, UpstreamReasoning: r.UpstreamReasoning, Status: r.Status, InputTokens: r.Input, OutputTokens: r.Output, TotalTokens: r.Total, UsageKnown: r.Known, Duration: r.Duration})
+	return m.ledger.Add(meter.Entry{
+		Time: r.Time, IP: r.IP, KeyID: r.KeyID, KeyName: r.KeyName, Model: r.Model, Channel: r.Channel,
+		Protocol: r.Protocol, DownstreamReasoning: r.DownstreamReasoning, UpstreamReasoning: r.UpstreamReasoning,
+		Status: r.Status, InputTokens: r.Input, CachedInputTokens: r.CachedInputTokens,
+		OutputTokens: r.Output, TotalTokens: r.Total, UsageKnown: r.Known, Duration: r.Duration,
+	})
 }
 
 func (m *metrics) Usage(keyID string, from, to time.Time) []admin.UsageTotal {
@@ -44,9 +52,10 @@ func (m *metrics) Usage(keyID string, from, to time.Time) []admin.UsageTotal {
 		}
 		r.Requests += int64(total.Requests)
 		r.UnknownRequests += int64(total.UnknownUsage)
-		r.InputTokens += total.InputTokens
-		r.OutputTokens += total.OutputTokens
-		r.TotalTokens += total.TotalTokens
+		r.InputTokens = tokenSum(r.InputTokens, total.InputTokens)
+		r.OutputTokens = tokenSum(r.OutputTokens, total.OutputTokens)
+		r.TotalTokens = tokenSum(r.TotalTokens, total.TotalTokens)
+		addCacheUsage(&r.CacheUsage, total)
 		results[r.KeyID] = r
 	}
 	byKey := make(map[string]map[string]admin.ModelUsage)
@@ -61,9 +70,10 @@ func (m *metrics) Usage(keyID string, from, to time.Time) []admin.UsageTotal {
 		row.Model = total.Model
 		row.Requests += int64(total.Requests)
 		row.UnknownRequests += int64(total.UnknownUsage)
-		row.InputTokens += total.InputTokens
-		row.OutputTokens += total.OutputTokens
-		row.TotalTokens += total.TotalTokens
+		row.InputTokens = tokenSum(row.InputTokens, total.InputTokens)
+		row.OutputTokens = tokenSum(row.OutputTokens, total.OutputTokens)
+		row.TotalTokens = tokenSum(row.TotalTokens, total.TotalTokens)
+		addCacheUsage(&row.CacheUsage, total)
 		byKey[total.KeyID][total.Model] = row
 	}
 	out := make([]admin.UsageTotal, 0, len(results))
@@ -97,9 +107,30 @@ func (m *metrics) Usage(keyID string, from, to time.Time) []admin.UsageTotal {
 	return out
 }
 
-func (m *metrics) Logs(query admin.LogQuery) admin.LogPage {
+func addCacheUsage(dst *admin.CacheUsage, src meter.Aggregate) {
+	if src.CachedInputTokens == nil || src.CacheEligibleInputTokens == nil {
+		return
+	}
+	merge := func(current *int64, next int64) *int64 {
+		if current != nil {
+			next = tokenSum(*current, next)
+		}
+		return &next
+	}
+	dst.CachedInputTokens = merge(dst.CachedInputTokens, *src.CachedInputTokens)
+	dst.CacheEligibleInputTokens = merge(dst.CacheEligibleInputTokens, *src.CacheEligibleInputTokens)
+}
+
+func tokenSum(a, b int64) int64 {
+	if a < 0 || b < 0 || a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
+}
+
+func (m *metrics) Logs(ctx context.Context, query admin.LogQuery) admin.LogPage {
 	before, _ := strconv.ParseUint(query.Before, 10, 64)
-	rows, err := m.ledger.QueryLogs(query.KeyID, before, query.Limit+1)
+	rows, err := m.ledger.QueryFilteredLogs(ctx, query.KeyID, query.Model, query.Channel, before, query.Limit+1)
 	page := admin.LogPage{Rows: []admin.LogRecord{}}
 	if err != nil {
 		log.Printf("query logs: %v", err)
@@ -109,20 +140,44 @@ func (m *metrics) Logs(query admin.LogQuery) admin.LogPage {
 		rows = rows[:query.Limit]
 		page.NextBefore = strconv.FormatUint(rows[len(rows)-1].ID, 10)
 	}
-	for _, r := range rows {
-		e := r.Entry
-		page.Rows = append(page.Rows, admin.LogRecord{ID: strconv.FormatUint(r.ID, 10), Time: e.Time, IP: e.IP, KeyID: e.KeyID, KeyName: e.KeyName, Model: e.Model, Protocol: e.Protocol, DownstreamReasoning: e.DownstreamReasoning, UpstreamReasoning: e.UpstreamReasoning, Status: e.Status, InputTokens: e.InputTokens, OutputTokens: e.OutputTokens, TotalTokens: e.TotalTokens, UsageKnown: e.UsageKnown, DurationMS: e.Duration.Milliseconds()})
+	for _, row := range rows {
+		page.Rows = append(page.Rows, toLogRecord(row))
 	}
 	page.Bytes, _ = m.ledger.LogBytes()
+	if query.IncludeFilters {
+		models, channels := map[string]struct{}{}, map[string]struct{}{}
+		err := m.ledger.ExportLogs(ctx, func(_ string, rows []meter.LogEntry) error {
+			for _, row := range rows {
+				if model := row.Entry.Model; model != "" {
+					models[model] = struct{}{}
+				}
+				if channel := row.Entry.Channel; channel != "" {
+					channels[channel] = struct{}{}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			log.Printf("query log filter options: %v", err)
+		}
+		for model := range models {
+			page.Models = append(page.Models, model)
+		}
+		for channel := range channels {
+			page.Channels = append(page.Channels, channel)
+		}
+		slices.Sort(page.Models)
+		slices.Sort(page.Channels)
+	}
 	return page
 }
 
 func (m *metrics) DeleteLogs(before time.Time) (int, error) { return m.ledger.ClearLogs(before) }
 func (m *metrics) DeleteUsage() (int, error)                { return m.ledger.ClearUsage() }
 func (m *metrics) SetRetention(r config.Retention) error {
-	if err := (config.Data{Retention: r}).Validate(); err != nil {
+	if err := r.Validate(); err != nil {
 		return err
 	}
-	return m.ledger.SetPolicy(meter.Policy{MaxBytes: r.MaxBytes, MaxAge: time.Duration(r.MaxAgeDays) * 24 * time.Hour, ProtectRecent: time.Duration(r.ProtectMinutes) * time.Minute})
+	return m.ledger.SetPolicy(meter.Policy{MaxBytes: r.MaxBytes, MaxAge: time.Duration(r.MaxAgeDays) * 24 * time.Hour})
 }
 func (m *metrics) prune() error { return m.ledger.Prune() }

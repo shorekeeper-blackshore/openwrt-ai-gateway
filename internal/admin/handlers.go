@@ -275,7 +275,11 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = n
 	}
-	s.json(w, 200, s.metrics.Logs(LogQuery{KeyID: r.URL.Query().Get("key_id"), Limit: limit, Before: r.URL.Query().Get("before")}))
+	query := r.URL.Query()
+	s.json(w, 200, s.metrics.Logs(r.Context(), LogQuery{
+		KeyID: query.Get("key_id"), Model: query.Get("model"), Channel: query.Get("channel"),
+		Limit: limit, Before: query.Get("before"), IncludeFilters: query.Get("include_filters") == "1",
+	}))
 }
 func (s *Server) deleteLogs(w http.ResponseWriter, r *http.Request) {
 	if s.metrics == nil {
@@ -299,18 +303,15 @@ func (s *Server) deleteLogs(w http.ResponseWriter, r *http.Request) {
 	s.json(w, 200, map[string]int{"deleted": n})
 }
 func (s *Server) retention(w http.ResponseWriter, r *http.Request) {
-	var v config.Retention
-	if !decode(w, r, &v) {
+	var input config.RetentionInput
+	if !decode(w, r, &input) {
 		return
 	}
+	var apply func(config.Retention) error
 	if s.metrics != nil {
-		if e := s.metrics.SetRetention(v); e != nil {
-			s.fail(w, 400, "invalid retention settings")
-			return
-		}
+		apply = s.metrics.SetRetention
 	}
-	e := s.store.Update(func(d *config.Data) error { d.Retention = v; return nil })
-	if e != nil {
+	if e := s.store.UpdateRetention(input, apply); e != nil {
 		s.fail(w, 400, e.Error())
 		return
 	}

@@ -55,6 +55,16 @@ type Usage struct {
 	TotalTokens       int64 `json:"total_tokens"`
 	CachedInputTokens int64 `json:"cached_input_tokens,omitempty"`
 	ReasoningTokens   int64 `json:"reasoning_tokens,omitempty"`
+	// CachedInputKnown distinguishes an explicit zero from an omitted cache count.
+	CachedInputKnown bool `json:"-"`
+}
+
+// ReportedCachedInput returns the cache-read count for telemetry when reported.
+func (u Usage) ReportedCachedInput() *int64 {
+	if !u.CachedInputKnown {
+		return nil
+	}
+	return &u.CachedInputTokens
 }
 
 type APIError struct {
@@ -96,6 +106,18 @@ func number(v any) int64 {
 	result, _ := value.Int64()
 	return result
 }
+func tokenCount(v any) (int64, bool) {
+	n, ok := v.(json.Number)
+	if !ok {
+		return 0, false
+	}
+	value, err := n.Int64()
+	if err != nil || value < 0 {
+		return 0, false
+	}
+	return value, true
+}
+
 func put(dst object, key string, value any) {
 	if value != nil {
 		dst[key] = value
@@ -160,31 +182,61 @@ func ExtractUsage(p Protocol, body []byte) Usage {
 
 func usageOf(p Protocol, root object) Usage {
 	var usage Usage
+	var cached any
 	switch p {
 	case OpenAIChat:
 		u := obj(root["usage"])
-		usage = Usage{number(u["prompt_tokens"]), number(u["completion_tokens"]), number(u["total_tokens"]), number(obj(u["prompt_tokens_details"])["cached_tokens"]), number(obj(u["completion_tokens_details"])["reasoning_tokens"])}
+		cached = obj(u["prompt_tokens_details"])["cached_tokens"]
+		usage = Usage{InputTokens: number(u["prompt_tokens"]), OutputTokens: number(u["completion_tokens"]), TotalTokens: number(u["total_tokens"]), ReasoningTokens: number(obj(u["completion_tokens_details"])["reasoning_tokens"])}
 	case OpenAIResponses:
 		if nested := obj(root["response"]); nested != nil {
 			root = nested
 		}
 		u := obj(root["usage"])
-		usage = Usage{number(u["input_tokens"]), number(u["output_tokens"]), number(u["total_tokens"]), number(obj(u["input_tokens_details"])["cached_tokens"]), number(obj(u["output_tokens_details"])["reasoning_tokens"])}
+		cached = obj(u["input_tokens_details"])["cached_tokens"]
+		usage = Usage{InputTokens: number(u["input_tokens"]), OutputTokens: number(u["output_tokens"]), TotalTokens: number(u["total_tokens"]), ReasoningTokens: number(obj(u["output_tokens_details"])["reasoning_tokens"])}
 	case AnthropicMessages:
-		if nested := obj(root["message"]); nested != nil {
-			root = nested
-		}
-		u := obj(root["usage"])
-		cached := number(u["cache_read_input_tokens"])
-		usage = Usage{InputTokens: number(u["input_tokens"]) + number(u["cache_creation_input_tokens"]) + cached, OutputTokens: number(u["output_tokens"]), CachedInputTokens: cached}
+		var input anthropicInputUsage
+		return input.merge(root, Usage{})
 	case Gemini:
 		u := obj(root["usageMetadata"])
 		thoughts := number(u["thoughtsTokenCount"])
-		usage = Usage{number(u["promptTokenCount"]), number(u["candidatesTokenCount"]) + thoughts, number(u["totalTokenCount"]), number(u["cachedContentTokenCount"]), thoughts}
+		cached = u["cachedContentTokenCount"]
+		usage = Usage{InputTokens: number(u["promptTokenCount"]), OutputTokens: number(u["candidatesTokenCount"]) + thoughts, TotalTokens: number(u["totalTokenCount"]), ReasoningTokens: thoughts}
 	}
+	usage.CachedInputTokens, usage.CachedInputKnown = tokenCount(cached)
 	if usage.TotalTokens == 0 {
 		usage.TotalTokens = usage.InputTokens + usage.OutputTokens
 	}
+	return usage
+}
+
+// Anthropic reports uncached input, cache writes and cache reads separately.
+// SSE usage snapshots can omit any component, so merge each count independently.
+type anthropicInputUsage struct {
+	uncached, cacheCreation int64
+}
+
+func (input *anthropicInputUsage) merge(root object, usage Usage) Usage {
+	if nested := obj(root["message"]); nested != nil {
+		root = nested
+	}
+	u := obj(root["usage"])
+	if n, ok := tokenCount(u["input_tokens"]); ok {
+		input.uncached = n
+	}
+	if n, ok := tokenCount(u["cache_creation_input_tokens"]); ok {
+		input.cacheCreation = n
+	}
+	if n, ok := tokenCount(u["cache_read_input_tokens"]); ok {
+		usage.CachedInputTokens = n
+		usage.CachedInputKnown = true
+	}
+	if n, ok := tokenCount(u["output_tokens"]); ok {
+		usage.OutputTokens = n
+	}
+	usage.InputTokens = input.uncached + input.cacheCreation + usage.CachedInputTokens
+	usage.TotalTokens = usage.InputTokens + usage.OutputTokens
 	return usage
 }
 

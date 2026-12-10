@@ -119,7 +119,7 @@ func TestConvertResponseAllPairs(t *testing.T) {
 		for _, to := range protocols {
 			t.Run(string(from)+"/"+string(to), func(t *testing.T) {
 				body, usage, err := ConvertResponse(from, to, []byte(fixtures[from]), "client-model")
-				if err != nil || usage != (Usage{InputTokens: 8, OutputTokens: 2, TotalTokens: 10, CachedInputTokens: 3}) {
+				if err != nil || usage != (Usage{InputTokens: 8, OutputTokens: 2, TotalTokens: 10, CachedInputTokens: 3, CachedInputKnown: true}) {
 					t.Fatalf("usage = %+v, error = %v", usage, err)
 				}
 				if from == to && string(body) != fixtures[from] {
@@ -165,7 +165,10 @@ data: [DONE]
 				t.Fatal("native stream changed bytes")
 			}
 			usage, err = ConvertStream(target, Chat, &out, &back, "client-model")
-			if err != nil || usage != wantUsage {
+			roundTripUsage := wantUsage
+			// Existing translations emit an explicit zero for cache usage.
+			roundTripUsage.CachedInputKnown = target != Chat
+			if err != nil || usage != roundTripUsage {
 				t.Fatalf("round trip usage = %+v, error = %v", usage, err)
 			}
 			var arguments strings.Builder
@@ -201,7 +204,7 @@ func TestAnthropicStreamUsageAndCRLF(t *testing.T) {
 		"event: message_stop\r\ndata: {\"type\":\"message_stop\"}\r\n\r\n"
 	var out bytes.Buffer
 	usage, err := ConvertStream(Anthropic, Anthropic, strings.NewReader(stream), &out, "")
-	if err != nil || out.String() != stream || usage != (Usage{InputTokens: 7, OutputTokens: 5, TotalTokens: 12, CachedInputTokens: 3}) {
+	if err != nil || out.String() != stream || usage != (Usage{InputTokens: 7, OutputTokens: 5, TotalTokens: 12, CachedInputTokens: 3, CachedInputKnown: true}) {
 		t.Fatalf("usage=%+v err=%v stream=%q", usage, err, out.String())
 	}
 }

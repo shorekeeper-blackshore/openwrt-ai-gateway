@@ -26,7 +26,7 @@ func TestLedgerRetentionAndPersistence(t *testing.T) {
 			}
 		}
 	}
-	if err = ledger.SetPolicy(Policy{MaxAge: 60 * time.Hour, MaxBytes: 200, ProtectRecent: time.Hour}); err != nil {
+	if err = ledger.SetPolicy(Policy{MaxAge: 24 * time.Hour, MaxBytes: 4096}); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := ledger.QueryLogs("test", 0, 2)
@@ -151,7 +151,7 @@ func TestLedgerLifetimeTokensMigrationAndRetention(t *testing.T) {
 	assertLifetime("other", 60)
 	assertLifetime("missing", 0)
 
-	// Drop the large request log at the hard budget while retaining its tokens.
+	// Drop request logs larger than the budget while retaining their tokens.
 	if err := ledger.SetPolicy(Policy{MaxBytes: 1}); err != nil {
 		t.Fatal(err)
 	}
@@ -164,8 +164,8 @@ func TestLedgerLifetimeTokensMigrationAndRetention(t *testing.T) {
 	if err := ledger.Add(Entry{KeyID: "key", TotalTokens: 100, UsageKnown: false}); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := ledger.ClearLogs(time.Time{}); err != nil || n != 1 {
-		t.Fatalf("clear logs = %d, %v; want one", n, err)
+	if n, err := ledger.ClearLogs(time.Time{}); err != nil || n != 0 {
+		t.Fatalf("clear logs = %d, %v; want zero", n, err)
 	}
 	if rows := ledger.QueryUsage(old, old); len(rows) != 0 {
 		t.Fatalf("daily history was not pruned: %+v", rows)

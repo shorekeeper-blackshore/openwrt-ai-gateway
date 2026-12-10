@@ -21,6 +21,7 @@ type streamWriter struct {
 	created           any
 	started, terminal bool
 	usage             Usage
+	anthropicInput    anthropicInputUsage
 	blocks            map[string]*streamBlock
 	order             []*streamBlock
 	calls, sequence   int
@@ -112,7 +113,9 @@ func (s *streamWriter) append(key string, delta part) error {
 	block.id = nonempty(block.id, delta.id)
 	block.name = nonempty(block.name, delta.name)
 	if signature := text(delta.native["thoughtSignature"]); signature != "" {
-		if block.native == nil { block.native = object{} }
+		if block.native == nil {
+			block.native = object{}
+		}
 		block.native["thoughtSignature"] = signature
 	}
 	previous := block.buffer.Len()
@@ -327,7 +330,9 @@ func (s *streamWriter) finalize() error {
 		if err := s.chat(object{}, s.finish); err != nil {
 			return err
 		}
-		if s.usage != (Usage{}) {
+		counts := s.usage
+		counts.CachedInputKnown = false // Preserve the existing wire behavior for all-zero usage.
+		if counts != (Usage{}) {
 			if err := s.send("", object{"id": responseID(s.target, s.id), "object": "chat.completion.chunk", "created": s.created, "model": s.model, "choices": []any{}, "usage": usageFields(s.target, s.usage)}); err != nil {
 				return err
 			}

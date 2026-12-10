@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"embed"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"aigateway/internal/config"
@@ -30,7 +32,8 @@ var webAssets embed.FS
 // return already aggregated, newest-first records and must bound their own storage work.
 type Metrics interface {
 	Usage(keyID string, from, to time.Time) []UsageTotal
-	Logs(query LogQuery) LogPage
+	Logs(ctx context.Context, query LogQuery) LogPage
+	ExportLogs(context.Context, func(string, []ExportLogRecord) error) error
 	DeleteLogs(before time.Time) (int, error)
 	DeleteUsage() (int, error)
 	SetRetention(config.Retention) error
@@ -44,6 +47,12 @@ type UsageTotal struct {
 	TotalTokens     int64        `json:"total_tokens"`
 	UnknownRequests int64        `json:"unknown_requests"`
 	Models          []ModelUsage `json:"models,omitempty"`
+	CacheUsage
+}
+
+type CacheUsage struct {
+	CachedInputTokens        *int64 `json:"cached_input_tokens,omitempty"`
+	CacheEligibleInputTokens *int64 `json:"cache_eligible_input_tokens,omitempty"`
 }
 
 type ModelUsage struct {
@@ -53,12 +62,16 @@ type ModelUsage struct {
 	OutputTokens    int64  `json:"output_tokens"`
 	TotalTokens     int64  `json:"total_tokens"`
 	UnknownRequests int64  `json:"unknown_requests"`
+	CacheUsage
 }
 
 type LogQuery struct {
-	KeyID  string
-	Limit  int
-	Before string
+	KeyID          string
+	Model          string
+	Channel        string
+	Limit          int
+	Before         string
+	IncludeFilters bool
 }
 type LogRecord struct {
 	ID                  string    `json:"id"`
@@ -67,6 +80,8 @@ type LogRecord struct {
 	KeyID               string    `json:"key_id"`
 	KeyName             string    `json:"key_name"`
 	Model               string    `json:"model"`
+	Channel             string    `json:"channel,omitempty"`
+	CachedInputTokens   *int64    `json:"cached_input_tokens,omitempty"`
 	Status              int       `json:"status"`
 	InputTokens         int64     `json:"input_tokens"`
 	OutputTokens        int64     `json:"output_tokens"`
@@ -81,6 +96,8 @@ type LogPage struct {
 	Rows       []LogRecord `json:"rows"`
 	NextBefore string      `json:"next_before"`
 	Bytes      int64       `json:"bytes"`
+	Models     []string    `json:"models,omitempty"`
+	Channels   []string    `json:"channels,omitempty"`
 }
 
 type session struct {
@@ -89,16 +106,17 @@ type session struct {
 }
 
 type Server struct {
-	store        *config.Store
-	modelScanner *gateway.Handler
-	passwordFile string
-	ticketDir    string
-	location     *time.Location
-	metrics      Metrics
-	mu           sync.Mutex
-	sessions     map[string]session
-	attempts     map[string][]time.Time
-	global       []time.Time
+	store         *config.Store
+	modelScanner  *gateway.Handler
+	passwordFile  string
+	ticketDir     string
+	location      *time.Location
+	metrics       Metrics
+	exportingLogs atomic.Bool
+	mu            sync.Mutex
+	sessions      map[string]session
+	attempts      map[string][]time.Time
+	global        []time.Time
 }
 
 func New(store *config.Store, passwordFile string, location *time.Location, metrics Metrics) http.Handler {
@@ -113,7 +131,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 	switch r.URL.Path {
-	case "/", "/style.css", "/app.js", "/favicon.svg":
+	case "/analysis.html", "/analysis.css", "/analysis.js":
+		serveAnalysisAsset(w, r)
+		return
+	case "/", "/style.css", "/app.js", "/favicon.svg", "/usage-shared.css", "/usage-shared.js":
 		name := strings.TrimPrefix(r.URL.Path, "/")
 		if name == "" {
 			name = "index.html"
@@ -126,9 +147,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		switch name {
 		case "index.html":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		case "style.css":
+		case "style.css", "usage-shared.css":
 			w.Header().Set("Content-Type", "text/css; charset=utf-8")
-		case "app.js":
+		case "app.js", "usage-shared.js":
 			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		case "favicon.svg":
 			w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
@@ -174,6 +195,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.usage(w, r)
 	case p == "/usage" && r.Method == "DELETE":
 		s.deleteUsage(w)
+	case r.URL.Path == "/api/admin/logs/export" && r.Method == http.MethodGet:
+		s.exportLogs(w, r)
 	case p == "/logs" && r.Method == "GET":
 		s.logs(w, r)
 	case p == "/logs" && r.Method == "DELETE":

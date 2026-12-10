@@ -160,6 +160,25 @@ return view.extend({
 			return /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/.test(value) || '请输入 IANA 时区名称，例如 Asia/Shanghai。';
 		};
 
+		const logDays = settings.option(form.Value, 'log_max_age_days', '日志明细保留天数');
+		logDays.description = '留空沿用管理页面的设置。填写 0 可关闭按天数清理。';
+		logDays.validate = function(sectionId, value) {
+			const text = (value || '').trim();
+			return (!text || (/^[0-9]+$/.test(text) && Number(text) <= 365)) || '请输入 0 到 365 的整数。';
+		};
+
+		const logSize = settings.option(form.Value, 'log_max_bytes', '日志明细存储上限');
+		logSize.description = '留空沿用管理页面的设置。可输入字节数，或使用 1024 进制的 K、M、G 后缀，例如 1M。';
+		logSize.validate = function(sectionId, value) {
+			const text = (value || '').trim();
+			if (!text)
+				return true;
+			const match = /^([0-9]+)([KMG]?)$/i.exec(text);
+			const multiplier = match && ({ K: 1024, M: 1048576, G: 1073741824 }[match[2].toUpperCase()] || 1);
+			const bytes = match && Number(match[1]) * multiplier;
+			return (Number.isSafeInteger(bytes) && bytes > 0) || '请输入正整数字节数，可加 K、M 或 G 后缀。';
+		};
+
 		function tlsPath(name, title, other) {
 			const option = settings.option(form.Value, name, title);
 			option.description = '选填，填写路由器上的绝对路径。须同时填写 TLS 证书和私钥的路径才能启用 HTTPS。';

@@ -1,0 +1,47 @@
+.token-number[type=button] {
+  display:inline-block;
+  border:0;
+  border-radius:3px;
+  padding:0;
+  background:transparent;
+  color:inherit;
+  font:inherit;
+  cursor:help;
+  text-decoration:none;
+}
+.token-number:focus-visible { outline:2px solid #4489db; outline-offset:3px; }
+.token-bubble[hidden] { display:none; }
+.token-bubble {
+  position:fixed;
+  z-index:50;
+  max-width:calc(100vw - 16px);
+  padding:6px 9px;
+  border-radius:6px;
+  background:#eaf0f7;
+  border:1px solid #c9d6e6;
+  box-shadow:0 3px 12px #13264026;
+  color:#000;
+  font:700 25px/1.25 system-ui,sans-serif;
+  font-variant-numeric:tabular-nums;
+  overflow-wrap:anywhere;
+  pointer-events:none;
+}
+.usage-expand[type=button] {
+  padding:4px 7px;
+  border-color:transparent;
+  background:transparent;
+  font-weight:600;
+  text-align:left;
+}
+.usage-expand[type=button]:hover { background:#edf2f8; }
+.usage-child { padding-left:14px; color:var(--muted); }
+.usage-table td:nth-child(n+3), .usage-table th:nth-child(n+3),
+.log-table td:nth-child(n+10), .log-table th:nth-child(n+10) {
+  text-align:right;
+  font-variant-numeric:tabular-nums;
+}
+.usage-log-filters { margin-bottom:12px; }
+.usage-log-pager span { font-variant-numeric:tabular-nums; }
+@media(max-width:760px) {
+  .token-bubble { font-size:21px; }
+}
