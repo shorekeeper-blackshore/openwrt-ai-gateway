@@ -36,6 +36,8 @@ type Metrics interface {
 	Usage(keyID string, from, to time.Time) []UsageTotal
 	Logs(ctx context.Context, query LogQuery) LogPage
 	ExportLogs(context.Context, func(string, []ExportLogRecord) error) error
+	UpstreamErrors(context.Context, UpstreamErrorQuery) (UpstreamErrorPage, error)
+	ExportUpstreamErrors(context.Context, func(string, []ExportUpstreamErrorRecord) error) error
 	DeleteLogs(before time.Time) (int, error)
 	DeleteUsage() (int, error)
 	SetRetention(config.Retention) error
@@ -77,6 +79,7 @@ type LogQuery struct {
 }
 type LogRecord struct {
 	ID                  string    `json:"id"`
+	RequestID           string    `json:"request_id,omitempty"`
 	Time                time.Time `json:"time"`
 	IP                  string    `json:"ip"`
 	KeyID               string    `json:"key_id"`
@@ -85,6 +88,7 @@ type LogRecord struct {
 	Channel             string    `json:"channel,omitempty"`
 	CachedInputTokens   *int64    `json:"cached_input_tokens,omitempty"`
 	Status              int       `json:"status"`
+	UpstreamStatus      int       `json:"upstream_status,omitempty"`
 	InputTokens         int64     `json:"input_tokens"`
 	OutputTokens        int64     `json:"output_tokens"`
 	TotalTokens         int64     `json:"total_tokens"`
@@ -108,17 +112,18 @@ type session struct {
 }
 
 type Server struct {
-	store         *config.Store
-	modelScanner  *gateway.Handler
-	passwordFile  string
-	ticketDir     string
-	location      *time.Location
-	metrics       Metrics
-	exportingLogs atomic.Bool
-	mu            sync.Mutex
-	sessions      map[string]session
-	attempts      map[string][]time.Time
-	global        []time.Time
+	store                   *config.Store
+	modelScanner            *gateway.Handler
+	passwordFile            string
+	ticketDir               string
+	location                *time.Location
+	metrics                 Metrics
+	exportingLogs           atomic.Bool
+	exportingUpstreamErrors atomic.Bool
+	mu                      sync.Mutex
+	sessions                map[string]session
+	attempts                map[string][]time.Time
+	global                  []time.Time
 }
 
 func New(store *config.Store, passwordFile string, location *time.Location, metrics Metrics) http.Handler {
@@ -199,6 +204,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.deleteUsage(w)
 	case r.URL.Path == "/api/admin/logs/export" && r.Method == http.MethodGet:
 		s.exportLogs(w, r)
+	case r.URL.Path == "/api/admin/upstream-errors/export" && r.Method == http.MethodGet:
+		s.exportUpstreamErrors(w, r)
+	case r.URL.Path == "/api/admin/upstream-errors" && r.Method == http.MethodGet:
+		s.upstreamErrors(w, r)
 	case p == "/logs" && r.Method == "GET":
 		s.logs(w, r)
 	case p == "/logs" && r.Method == "DELETE":

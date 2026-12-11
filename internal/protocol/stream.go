@@ -69,60 +69,68 @@ func ConvertStreamWithOptions(from, to Protocol, src io.Reader, dst io.Writer, m
 	state := newStreamWriter(to, dst, model)
 	native := from == to
 	var streamErr error
+	failFrame := func(frame sseFrame, incomplete bool, err error) (Usage, error) {
+		if opts.ObserveStreamFailure != nil {
+			opts.ObserveStreamFailure(frame.raw, incomplete)
+		}
+		return state.usage, err
+	}
 	for {
 		frame, err := readFrame(reader)
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return state.usage, err
+			return failFrame(frame, true, err)
+		}
+		done := bytes.Equal(bytes.TrimSpace(frame.data), []byte("[DONE]"))
+		var data object
+		if !done && (len(frame.data) > 0 || isErrorEvent(frame.event)) {
+			data, err = decode(frame.data)
+			if err != nil && (!native || opts.ReturnStreamErrors) {
+				return failFrame(frame, false, upstreamPayload("invalid provider SSE JSON: "+err.Error()))
+			}
+		}
+		if data != nil {
+			state.updateUsage(from, data)
+			if err := streamError(from, frame.event, data); err != nil {
+				if !native || opts.ReturnStreamErrors {
+					return failFrame(frame, false, err)
+				}
+				streamErr = err
+			} else {
+				opts.observeReasoning(from, data)
+			}
 		}
 		if native {
+			state.terminal = state.terminal || done || nativeStreamComplete(from, frame.event, data)
 			if err := writeAndFlush(dst, frame.raw); err != nil {
 				return state.usage, err
 			}
-		}
-		if len(frame.data) == 0 {
 			continue
 		}
-		if bytes.Equal(bytes.TrimSpace(frame.data), []byte("[DONE]")) {
+		if done {
 			state.terminal = true
-			if !native {
-				break
-			}
-			continue
+			break
 		}
-		data, err := decode(frame.data)
-		if err != nil {
-			if native {
-				continue
-			}
-			return state.usage, upstreamPayload("invalid provider SSE JSON: " + err.Error())
-		}
-		state.updateUsage(from, data)
-		if err := streamError(from, frame.event, data); err != nil {
-			if !native {
-				return state.usage, err
-			}
-			streamErr = err
-			continue
-		}
-		opts.observeReasoning(from, data)
-		if native {
+		if data == nil {
 			continue
 		}
 		if err := state.consume(from, frame.event, data); err != nil {
-			return state.usage, err
+			return failFrame(frame, false, err)
 		}
 		if state.terminal {
 			break
 		}
 	}
 	if native {
+		if opts.ReturnStreamErrors && !state.terminal {
+			return failFrame(sseFrame{}, true, upstreamPayload("provider SSE ended before its terminal event"))
+		}
 		return state.usage, streamErr
 	}
 	if !state.terminal && state.finish == "" {
-		return state.usage, upstreamPayload("provider SSE ended before its terminal event")
+		return failFrame(sseFrame{}, true, upstreamPayload("provider SSE ended before its terminal event"))
 	}
 	if from == Gemini && to != Gemini {
 		for _, block := range state.order {
@@ -134,9 +142,38 @@ func ConvertStreamWithOptions(from, to Protocol, src io.Reader, dst io.Writer, m
 	return state.usage, state.finalize()
 }
 
+func isErrorEvent(event string) bool {
+	return event == "error" || event == "response.failed" || event == "response.cancelled"
+}
+
+func nativeStreamComplete(p Protocol, event string, data object) bool {
+	event = nonempty(text(data["type"]), event)
+	switch p {
+	case OpenAIResponses:
+		return event == "response.completed" || event == "response.incomplete"
+	case AnthropicMessages:
+		return event == "message_stop"
+	case OpenAIChat:
+		for _, choice := range array(data["choices"]) {
+			if text(obj(choice)["finish_reason"]) != "" {
+				return true
+			}
+		}
+	case Gemini:
+		if obj(data["promptFeedback"])["blockReason"] != nil {
+			return true
+		}
+		for _, candidate := range array(data["candidates"]) {
+			if text(obj(candidate)["finishReason"]) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func streamError(p Protocol, event string, root object) error {
-	event = nonempty(text(root["type"]), event)
-	if root["error"] != nil || event == "error" || event == "response.failed" || event == "response.cancelled" {
+	if root["error"] != nil || isErrorEvent(event) || isErrorEvent(text(root["type"])) {
 		data := root
 		if nested := obj(root["response"]); nested != nil {
 			data = nested

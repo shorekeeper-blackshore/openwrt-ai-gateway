@@ -50,6 +50,8 @@ type Entry struct {
 	TotalTokens       int64         `json:"total_tokens"`
 	UsageKnown        bool          `json:"usage_known"`
 	Duration          time.Duration `json:"duration,omitempty"`
+	UpstreamStatus    int           `json:"upstream_status,omitempty"`
+	RequestID         string        `json:"request_id,omitempty"`
 }
 
 // Aggregate reports totals for a key and local calendar date.
@@ -91,8 +93,9 @@ type LogEntry struct {
 // Policy bounds logical log bytes and optionally their age. A zero MaxAge
 // disables age pruning. Aggregates are retained independently.
 type Policy struct {
-	MaxBytes int64
-	MaxAge   time.Duration
+	MaxBytes              int64
+	MaxAge                time.Duration
+	UpstreamErrorMaxBytes int64
 }
 
 // Ledger is a transactional BoltDB-backed meter. Multiple Ledger instances
@@ -125,7 +128,7 @@ func OpenLedger(path string, loc *time.Location) (*Ledger, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &Ledger{db: db, loc: loc, policy: Policy{MaxBytes: ledgerDefaultBytes, MaxAge: ledgerDefaultAge}}
+	l := &Ledger{db: db, loc: loc, policy: Policy{MaxBytes: ledgerDefaultBytes, MaxAge: ledgerDefaultAge, UpstreamErrorMaxBytes: defaultUpstreamErrorMaxBytes}}
 	err = db.Update(func(tx *bolt.Tx) error {
 		for _, name := range [][]byte{ledgerLogs, ledgerAggregates, ledgerMeta} {
 			if _, e := tx.CreateBucketIfNotExists(name); e != nil {
@@ -163,7 +166,7 @@ func OpenLedger(path string, loc *time.Location) (*Ledger, error) {
 				return err
 			}
 		}
-		if err := ensureLogExportSource(tx.Bucket(ledgerMeta)); err != nil {
+		if err := ensureExportSource(tx.Bucket(ledgerMeta), ledgerExportSource); err != nil {
 			return err
 		}
 		if tx.Bucket(ledgerLogOrder) == nil {
@@ -191,9 +194,11 @@ func OpenLedger(path string, loc *time.Location) (*Ledger, error) {
 			if err := tx.Bucket(ledgerLogs).ForEach(func(k, v []byte) error { n += uint64(len(k) + len(v)); return nil }); err != nil {
 				return err
 			}
-			return tx.Bucket(ledgerMeta).Put(ledgerLogBytes, logKey(n))
+			if err := tx.Bucket(ledgerMeta).Put(ledgerLogBytes, logKey(n)); err != nil {
+				return err
+			}
 		}
-		return nil
+		return initUpstreamErrors(tx, uint64(l.policy.UpstreamErrorMaxBytes))
 	})
 	if err != nil {
 		_ = db.Close()
@@ -346,6 +351,12 @@ func addLifetimeTokens(b *bolt.Bucket, key []byte, delta int64) error {
 
 // Add atomically updates the daily and lifetime aggregates and any retained log.
 func (l *Ledger) Add(e Entry) error {
+	return l.AddWithUpstreamError(e, nil)
+}
+
+// AddWithUpstreamError records an exception under its own retention policy,
+// even when the associated request row cannot be retained.
+func (l *Ledger) AddWithUpstreamError(e Entry, failure *UpstreamFailure) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.db == nil {
@@ -364,6 +375,11 @@ func (l *Ledger) Add(e Entry) error {
 		e.CachedInputTokens = nil
 	}
 	return l.db.Update(func(tx *bolt.Tx) error {
+		if failure != nil {
+			if err := putUpstreamError(tx, e, *failure, uint64(l.policy.UpstreamErrorMaxBytes)); err != nil {
+				return err
+			}
+		}
 		meta := tx.Bucket(ledgerMeta)
 		seq := binary.BigEndian.Uint64(meta.Get(ledgerSequence))
 		if seq == ^uint64(0) {
@@ -772,6 +788,9 @@ func (l *Ledger) SetPolicy(p Policy) error {
 	if p.MaxBytes <= 0 {
 		p.MaxBytes = ledgerDefaultBytes
 	}
+	if p.UpstreamErrorMaxBytes <= 0 {
+		p.UpstreamErrorMaxBytes = defaultUpstreamErrorMaxBytes
+	}
 	if p.MaxAge < 0 {
 		return fmt.Errorf("meter: negative max age")
 	}
@@ -841,6 +860,11 @@ func (l *Ledger) pruneLocked(now time.Time, policy Policy) error {
 	return l.db.Update(func(tx *bolt.Tx) error {
 		if err := trimLogs(tx, logBytes(tx), policy, now); err != nil {
 			return err
+		}
+		if size := upstreamErrorBytes(tx); size > uint64(policy.UpstreamErrorMaxBytes) {
+			if err := trimUpstreamErrors(tx, size, uint64(policy.UpstreamErrorMaxBytes)); err != nil {
+				return err
+			}
 		}
 		cutoff := now.In(l.loc).AddDate(0, 0, -ledgerHistoryDays).Format("2006-01-02")
 		ag := tx.Bucket(ledgerAggregates)

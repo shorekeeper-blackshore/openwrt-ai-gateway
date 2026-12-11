@@ -36,10 +36,16 @@
 .usage-expand[type=button]:hover { background:#edf2f8; }
 .usage-child { padding-left:14px; color:var(--muted); }
 .usage-table td:nth-child(n+3), .usage-table th:nth-child(n+3),
-.log-table td:nth-child(n+10), .log-table th:nth-child(n+10) {
+.log-table td:nth-child(n+11), .log-table th:nth-child(n+11) {
   text-align:right;
   font-variant-numeric:tabular-nums;
 }
+.exception-error { max-width:28ch; white-space:normal; overflow-wrap:anywhere; }
+.exception-detail { white-space:normal; }
+.exception-detail dl { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:4px 12px; margin:0; }
+.exception-detail dt { font-weight:600; }
+.exception-detail dd { margin:0; overflow-wrap:anywhere; white-space:pre-wrap; }
+.exception-body { max-height:24rem; overflow:auto; padding:12px; background:#edf2f8; white-space:pre-wrap; overflow-wrap:anywhere; }
 .usage-log-filters { margin-bottom:12px; }
 .usage-log-pager span { font-variant-numeric:tabular-nums; }
 @media(max-width:760px) {

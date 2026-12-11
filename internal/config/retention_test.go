@@ -39,7 +39,7 @@ func TestRetentionConfigMigrationAndOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Snapshot().Retention; got.MaxAgeDays != 3 || got.MaxBytes != 8<<20 {
+	if got := s.Snapshot().Retention; got.MaxAgeDays != 3 || got.MaxBytes != 8<<20 || got.UpstreamErrorLogMaxBytes != 8<<20 {
 		t.Fatalf("unexpected legacy policy: %+v", got)
 	}
 	if err := s.SetRetentionOverrides(Retention{AgeManaged: true, MaxAgeDays: 0}); err != nil {
@@ -51,8 +51,8 @@ func TestRetentionConfigMigrationAndOverrides(t *testing.T) {
 	if err := s.UpdateRetention(RetentionInput{MaxAgeDays: json.RawMessage(`5`)}, nil); err == nil {
 		t.Fatal("a managed field was writable")
 	}
-	if err := s.UpdateRetention(RetentionInput{MaxBytes: json.RawMessage(`"2G"`)}, func(r Retention) error {
-		if r.MaxAgeDays != 0 || r.MaxBytes != 2<<30 {
+	if err := s.UpdateRetention(RetentionInput{MaxBytes: json.RawMessage(`"2G"`), UpstreamErrorLogMaxBytes: json.RawMessage(`"4m"`)}, func(r Retention) error {
+		if r.MaxAgeDays != 0 || r.MaxBytes != 2<<30 || r.UpstreamErrorLogMaxBytes != 4<<20 {
 			t.Errorf("unexpected applied policy: %+v", r)
 		}
 		return nil
@@ -63,7 +63,7 @@ func TestRetentionConfigMigrationAndOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := s.Snapshot().Retention; got.MaxAgeDays != 3 || got.MaxBytes != 2<<30 || got.AgeManaged {
+	if got := s.Snapshot().Retention; got.MaxAgeDays != 3 || got.MaxBytes != 2<<30 || got.UpstreamErrorLogMaxBytes != 4<<20 || got.AgeManaged {
 		t.Fatalf("override replaced persisted settings: %+v", got)
 	}
 	for _, age := range []string{`null`, `""`, `0`} {

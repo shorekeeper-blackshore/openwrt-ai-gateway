@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"net"
@@ -33,6 +32,9 @@ type Record struct {
 	Input, Output, Total                   int64
 	Known                                  bool
 	Duration                               time.Duration
+	UpstreamStatus                         int
+	RequestID                              string
+	UpstreamFailure                        *UpstreamFailure
 }
 
 type Handler struct {
@@ -235,6 +237,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var usage protocol.Usage
 	var downstreamReasoning, upstreamReasoning, channel string
 	known := false
+	var upstreamStatus int
+	var upstreamFailure *UpstreamFailure
+	id := requestID()
+	w.Header().Set("X-Request-ID", id)
+	failUpstream := func(message string) {
+		status = http.StatusBadGateway
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write(protocol.FormatError(p, &protocol.APIError{Status: status, Code: "upstream_error", Message: message}))
+	}
 	defer func() {
 		if quotaSlot {
 			defer h.releaseQuotaSlot(key.ID)
@@ -247,7 +259,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Channel: channel, CachedInputTokens: usage.ReportedCachedInput(),
 			DownstreamReasoning: downstreamReasoning, UpstreamReasoning: upstreamReasoning,
 			Status: status, Input: usage.InputTokens, Output: usage.OutputTokens, Total: usage.TotalTokens,
-			Known: known, Duration: time.Since(start),
+			Known: known, Duration: time.Since(start), UpstreamStatus: upstreamStatus, RequestID: id, UpstreamFailure: upstreamFailure,
 		}); err != nil {
 			log.Printf("request meter: %v", err)
 		}
@@ -337,9 +349,40 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
+	channel = strings.TrimSpace(c.Name)
+	if channel == "" {
+		channel = route.ChannelID
+	}
 	upstream := map[string]protocol.Protocol{"chat": protocol.OpenAIChat, "responses": protocol.OpenAIResponses, "anthropic": protocol.AnthropicMessages, "gemini": protocol.Gemini}[c.Protocol]
+	var resp *http.Response
+	var upstreamHost string
+	var redact *strings.Replacer
+	captureFailure := func(stage, summary string, cause error, raw []byte, incomplete bool) {
+		if redact == nil {
+			redact = diagnosticRedactor(token, c.APIKey, c.BaseURL, c.ProxyURL)
+		}
+		// Avoid processing oversized diagnostics even if the original payload was larger.
+		body, truncated := boundedDiagnostic(string(raw[:min(len(raw), maxUpstreamDiagnosticBody+1)]), maxUpstreamDiagnosticBody)
+		body, redactedTruncated := boundedDiagnostic(redact.Replace(body), maxUpstreamDiagnosticBody)
+		detail, _ := boundedDiagnostic(diagnosticDetail(cause), maxUpstreamDiagnosticBody)
+		detail, _ = boundedDiagnostic(redact.Replace(detail), 4096)
+		failure := &UpstreamFailure{
+			Stage: stage, Summary: summary, Detail: detail, Body: body,
+			BodyTruncated: incomplete || truncated || redactedTruncated,
+			Protocol:      string(upstream), Model: route.UpstreamModel, Host: upstreamHost, Stream: stream,
+		}
+		if resp != nil {
+			failure.RequestID, _ = boundedDiagnostic(redact.Replace(upstreamRequestID(resp.Header)), 512)
+			failure.ContentType, _ = boundedDiagnostic(redact.Replace(resp.Header.Get("Content-Type")), 512)
+		}
+		upstreamFailure = failure
+	}
+	rejectUpstream := func(stage, summary string, cause error, raw []byte, incomplete bool) {
+		captureFailure(stage, summary, cause, raw, incomplete)
+		failUpstream(summary)
+	}
 	if upstream == "" {
-		fail(502, "Upstream channel unavailable")
+		rejectUpstream("channel", "Upstream channel unavailable", nil, nil, false)
 		return
 	}
 	if len(route.Capabilities) > 0 {
@@ -373,16 +416,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	target, err := endpoint(c, route.UpstreamModel, stream)
 	if err != nil {
-		fail(502, "Invalid upstream endpoint")
+		rejectUpstream("endpoint", "Invalid upstream endpoint", nil, nil, false)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Minute)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(b))
 	if err != nil {
-		fail(502, "Invalid upstream request")
+		rejectUpstream("request", "Invalid upstream request", nil, nil, false)
 		return
 	}
+	upstreamHost = req.URL.Host
 	req.Header.Set("Content-Type", "application/json")
 	if stream {
 		req.Header.Set("Accept", "text/event-stream")
@@ -409,31 +453,24 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			req.Header.Set("x-goog-api-key", c.APIKey)
 		}
 	}
-	channel = strings.TrimSpace(c.Name)
-	if channel == "" {
-		channel = c.ID
-	}
-	resp, err := h.client(c.ProxyURL).Do(req)
+	resp, err = h.client(c.ProxyURL).Do(req)
 	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			fail(504, "Upstream timed out")
-		} else {
-			fail(502, "Upstream connection failed")
+		var timeout net.Error
+		switch {
+		case r.Context().Err() != nil:
+			status = 499
+		case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()):
+			rejectUpstream("transport", "Upstream timed out", err, nil, false)
+		default:
+			rejectUpstream("transport", "Upstream connection failed", err, nil, false)
 		}
 		return
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		code := resp.StatusCode
-		if code < 400 || code == http.StatusUnauthorized || code == http.StatusForbidden {
-			code = http.StatusBadGateway
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10))
-		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-			fail(code, fmt.Sprintf("Upstream %s rejected the channel credential or access (HTTP %d)", c.Protocol, resp.StatusCode))
-			return
-		}
-		fail(code, fmt.Sprintf("Upstream %s returned HTTP %d", c.Protocol, resp.StatusCode))
+	upstreamStatus = resp.StatusCode
+	if upstreamStatus < 200 || upstreamStatus >= 300 {
+		raw, readErr := readDiagnosticBody(resp.Body, cancel)
+		rejectUpstream("http_status", upstreamHTTPMessage(upstreamStatus), readErr, raw, readErr != nil)
 		return
 	}
 	responseOptions := protocol.ResponseOptions{
@@ -442,37 +479,62 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if stream {
 		if !strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-			fail(502, "Upstream did not return an event stream")
+			raw, readErr := readDiagnosticBody(resp.Body, cancel)
+			rejectUpstream("content_type", "Upstream did not return an event stream", readErr, raw, readErr != nil)
 			return
 		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("X-Accel-Buffering", "no")
-		status = resp.StatusCode
-		w.WriteHeader(status)
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
+		sse := &streamResponse{ResponseWriter: w, status: resp.StatusCode}
+		responseOptions.ReturnStreamErrors = true
+		var failedFrame []byte
+		var incompleteFrame bool
+		responseOptions.ObserveStreamFailure = func(frame []byte, incomplete bool) {
+			failedFrame = frame[:min(len(frame), maxUpstreamDiagnosticBody+1)]
+			incompleteFrame = incomplete
 		}
-		usage, err = protocol.ConvertStreamWithOptions(upstream, p, resp.Body, w, model, responseOptions)
+		usage, err = protocol.ConvertStreamWithOptions(upstream, p, resp.Body, sse, model, responseOptions)
 		known = usage.TotalTokens > 0 || usage.InputTokens > 0 || usage.OutputTokens > 0
-		if err != nil {
-			if r.Context().Err() != nil {
-				status = 499
-			} else {
-				status = 502
-			}
-			log.Printf("stream ended early for model %s", route.ID)
+		if r.Context().Err() != nil || sse.writeFailed {
+			status = 499
+			return
 		}
+		if err == nil && sse.started {
+			status = resp.StatusCode
+			return
+		}
+		message := "Upstream event stream was interrupted or invalid"
+		var providerError *protocol.APIError
+		if errors.As(err, &providerError) && providerError.Code != "invalid_upstream_response" {
+			message = "Upstream reported an error in the event stream"
+		}
+		if !sse.started {
+			rejectUpstream("stream", message, err, failedFrame, incompleteFrame)
+			return
+		}
+		status = resp.StatusCode
+		captureFailure("stream", message, err, failedFrame, incompleteFrame)
+		_, _ = sse.Write(protocol.FormatStreamError(p, &protocol.APIError{
+			Status: http.StatusBadGateway, Code: "upstream_error", Message: message,
+		}))
+		_ = sse.Flush()
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil || len(raw) > maxResponse {
-		fail(502, "Upstream response exceeds the size limit or was interrupted")
+		if r.Context().Err() != nil {
+			status = 499
+			return
+		}
+		rejectUpstream("read_body", "Upstream response exceeds the size limit or was interrupted", err, raw, true)
 		return
 	}
 	converted, u, err := protocol.ConvertResponseWithOptions(upstream, p, raw, model, responseOptions)
 	if err != nil {
-		fail(502, "Invalid or unsupported upstream response")
+		message := "Invalid or unsupported upstream response"
+		var providerError *protocol.APIError
+		if errors.As(err, &providerError) && providerError.Code != "invalid_upstream_response" {
+			message = "Upstream reported an error in the response"
+		}
+		rejectUpstream("response", message, err, raw, false)
 		return
 	}
 	usage = u
@@ -481,6 +543,35 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	status = resp.StatusCode
 	w.WriteHeader(status)
 	_, _ = w.Write(converted)
+}
+
+// Delay committing SSE headers so failures before the first emitted frame can be JSON 502s.
+type streamResponse struct {
+	http.ResponseWriter
+	status               int
+	started, writeFailed bool
+}
+
+func (s *streamResponse) Write(data []byte) (int, error) {
+	if !s.started {
+		s.started = true
+		s.Header().Set("Content-Type", "text/event-stream")
+		s.Header().Set("Cache-Control", "no-cache")
+		s.Header().Set("X-Accel-Buffering", "no")
+		s.WriteHeader(s.status)
+	}
+	n, err := s.ResponseWriter.Write(data)
+	s.writeFailed = err != nil || n != len(data)
+	return n, err
+}
+
+func (s *streamResponse) Flush() error {
+	err := http.NewResponseController(s.ResponseWriter).Flush()
+	if errors.Is(err, http.ErrNotSupported) {
+		return nil
+	}
+	s.writeFailed = s.writeFailed || err != nil
+	return err
 }
 
 func hasUsage(p protocol.Protocol, raw []byte) bool {

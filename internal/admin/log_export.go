@@ -2,9 +2,11 @@ package admin
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -22,7 +24,7 @@ type logExportHeader struct {
 	Format                  string `json:"format"`
 	Version                 int    `json:"version"`
 	SourceID                string `json:"source_id"`
-	UpstreamReasoningSource string `json:"upstream_reasoning_source"`
+	UpstreamReasoningSource string `json:"upstream_reasoning_source,omitempty"`
 }
 
 func (s *Server) exportLogs(w http.ResponseWriter, r *http.Request) {
@@ -30,22 +32,26 @@ func (s *Server) exportLogs(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, http.StatusServiceUnavailable, "logs unavailable")
 		return
 	}
-	if !s.exportingLogs.CompareAndSwap(false, true) {
+	serveLogExport(s, w, r, &s.exportingLogs, logExportHeader{Format: "ai-gateway-request-logs", Version: 1, UpstreamReasoningSource: "response"}, "ai-gateway-logs", s.metrics.ExportLogs)
+}
+
+func serveLogExport[T any](s *Server, w http.ResponseWriter, r *http.Request, busy *atomic.Bool, header logExportHeader, filename string, export func(context.Context, func(string, []T) error) error) {
+	if !busy.CompareAndSwap(false, true) {
 		s.fail(w, http.StatusServiceUnavailable, "another log download is in progress")
 		return
 	}
-	defer s.exportingLogs.Store(false)
+	defer busy.Store(false)
 	controller := http.NewResponseController(w)
 	started := false
 	var rowCount int
-	err := s.metrics.ExportLogs(r.Context(), func(source string, rows []ExportLogRecord) error {
+	err := export(r.Context(), func(source string, rows []T) error {
 		if err := r.Context().Err(); err != nil {
 			return err
 		}
 		var page bytes.Buffer
 		encoder := json.NewEncoder(&page)
 		if !started {
-			header := logExportHeader{Format: "ai-gateway-request-logs", Version: 1, SourceID: source, UpstreamReasoningSource: "response"}
+			header.SourceID = source
 			if err := encoder.Encode(header); err != nil {
 				return err
 			}
@@ -60,7 +66,7 @@ func (s *Server) exportLogs(w http.ResponseWriter, r *http.Request) {
 		if !started {
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
-			w.Header().Set("Content-Disposition", `attachment; filename="ai-gateway-logs-`+time.Now().UTC().Format("20060102T150405Z")+`.ndjson"`)
+			w.Header().Set("Content-Disposition", `attachment; filename="`+filename+"-"+time.Now().UTC().Format("20060102T150405Z")+`.ndjson"`)
 			started = true
 		}
 		if _, err := page.WriteTo(w); err != nil {

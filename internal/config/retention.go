@@ -12,12 +12,16 @@ const MaxRetentionBytes int64 = 1<<53 - 1
 
 const maxRetentionDays = 365
 
-// Retention applies to request log details. Zero days disables age pruning.
+const DefaultUpstreamErrorLogMaxBytes int64 = 8 << 20
+
+// Retention configures separate request and upstream error log budgets.
+// Zero days disables request log age pruning.
 type Retention struct {
-	MaxAgeDays  int   `json:"max_age_days"`
-	MaxBytes    int64 `json:"max_bytes"`
-	AgeManaged  bool  `json:"age_managed,omitempty"`
-	SizeManaged bool  `json:"size_managed,omitempty"`
+	MaxAgeDays               int   `json:"max_age_days"`
+	MaxBytes                 int64 `json:"max_bytes"`
+	AgeManaged               bool  `json:"age_managed,omitempty"`
+	SizeManaged              bool  `json:"size_managed,omitempty"`
+	UpstreamErrorLogMaxBytes int64 `json:"upstream_error_log_max_bytes"`
 }
 
 func (r Retention) Validate() error {
@@ -26,6 +30,9 @@ func (r Retention) Validate() error {
 	}
 	if r.MaxBytes <= 0 || r.MaxBytes > MaxRetentionBytes {
 		return errors.New("日志明细存储上限超出范围")
+	}
+	if r.UpstreamErrorLogMaxBytes <= 0 || r.UpstreamErrorLogMaxBytes > MaxRetentionBytes {
+		return errors.New("上游异常日志存储上限超出范围")
 	}
 	return nil
 }
@@ -69,9 +76,10 @@ func ParseRetentionBytes(text string) (int64, error) {
 
 // RetentionInput is the wire/storage shape, including the ignored legacy option.
 type RetentionInput struct {
-	MaxAgeDays  json.RawMessage `json:"max_age_days"`
-	MaxBytes    json.RawMessage `json:"max_bytes"`
-	LegacyGuard json.RawMessage `json:"protect_minutes"`
+	MaxAgeDays               json.RawMessage `json:"max_age_days"`
+	MaxBytes                 json.RawMessage `json:"max_bytes"`
+	LegacyGuard              json.RawMessage `json:"protect_minutes"`
+	UpstreamErrorLogMaxBytes json.RawMessage `json:"upstream_error_log_max_bytes"`
 }
 
 // Parse merges fields that are present into defaults. Legacy zero byte budgets
@@ -100,6 +108,15 @@ func (in RetentionInput) Parse(defaults Retention, legacy bool) (Retention, erro
 			if err != nil {
 				return Retention{}, err
 			}
+		}
+	}
+	if len(in.UpstreamErrorLogMaxBytes) != 0 {
+		text, err := retentionValue(in.UpstreamErrorLogMaxBytes)
+		if err == nil {
+			r.UpstreamErrorLogMaxBytes, err = ParseRetentionBytes(text)
+		}
+		if err != nil {
+			return Retention{}, errors.New("上游异常日志存储上限须为正整数，可加 K、M 或 G 后缀")
 		}
 	}
 	return r, r.Validate()
@@ -147,6 +164,7 @@ func (s *Store) UpdateRetention(input RetentionInput, apply func(Retention) erro
 		return errors.New("请在 LuCI 或服务启动配置中修改锁定的日志设置")
 	}
 	data := previous
+	data.Retention.UpstreamErrorLogMaxBytes = next.UpstreamErrorLogMaxBytes
 	if !current.AgeManaged {
 		data.Retention.MaxAgeDays = next.MaxAgeDays
 	}

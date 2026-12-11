@@ -54,6 +54,10 @@ type ResponseOptions struct {
 	Scope      string
 	// ObserveReasoning receives only explicit, recognized upstream response levels.
 	ObserveReasoning func(string)
+	// ReturnStreamErrors lets the gateway render its own error envelope for native streams.
+	ReturnStreamErrors bool
+	// ObserveStreamFailure receives only the frame responsible for an upstream error.
+	ObserveStreamFailure func(frame []byte, incomplete bool)
 }
 
 func (o ResponseOptions) observeReasoning(p Protocol, root object) {
@@ -327,6 +331,19 @@ func kindForStatus(status int) string {
 		return "invalid_request_error"
 	}
 	return "api_error"
+}
+
+// FormatStreamError reports a gateway failure after HTTP headers have been sent.
+func FormatStreamError(p Protocol, err *APIError) []byte {
+	body := FormatError(p, err)
+	if p == OpenAIResponses {
+		body, _ = json.Marshal(object{"type": "error", "code": err.Code, "message": err.Message, "param": nil})
+	}
+	prefix := "data: "
+	if p == AnthropicMessages || p == OpenAIResponses {
+		prefix = "event: error\ndata: "
+	}
+	return []byte(prefix + string(body) + "\n\n")
 }
 
 func FormatError(p Protocol, err *APIError) []byte {

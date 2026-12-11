@@ -1,13 +1,20 @@
 'use strict';
 
 (() => {
-  const format = 'ai-gateway-request-logs';
+  const requestFormat = 'ai-gateway-request-logs';
+  const exceptionFormat = 'ai-gateway-upstream-errors';
+  const focusExceptions = new URLSearchParams(window.location.search).get('view') === 'upstream-errors';
+  if (focusExceptions) {
+    const title = '上游异常日志离线分析';
+    document.title = `AI 网关 · ${title}`;
+    document.getElementById('analysis-title').textContent = title;
+  }
   const groupLimit = 100;
   const numberFormat = new Intl.NumberFormat('zh-CN');
   const decimal = /^(0|[1-9]\d{0,18})$/;
   const positiveID = /^[1-9]\d{0,19}$/;
   const tokenString = value => typeof value === 'string' && decimal.test(value);
-  const { token, percent, usageTable, logFilters, logPage, hideBubble } = window.UsageDisplay;
+  const { token, percent, usageTable, logFilters, logPage, upstreamStatusLabel, hideBubble } = window.UsageDisplay;
 
   async function* readLines(file, signal) {
     const reader = file.stream().getReader();
@@ -44,7 +51,8 @@
         typeof row.key_id !== 'string' || typeof row.key_name !== 'string' || typeof row.model !== 'string' ||
         typeof row.usage_known !== 'boolean' || !Number.isSafeInteger(row.status) ||
         !Number.isSafeInteger(row.duration_ms) || row.duration_ms < 0 ||
-        ![row.channel, row.ip, row.protocol, row.downstream_reasoning, row.upstream_reasoning]
+        (row.upstream_status !== undefined && !Number.isSafeInteger(row.upstream_status)) ||
+        ![row.request_id, row.channel, row.ip, row.protocol, row.downstream_reasoning, row.upstream_reasoning, row.upstream_error]
           .every(value => value === undefined || typeof value === 'string') ||
         (row.cached_input_tokens !== undefined && !tokenString(row.cached_input_tokens)) ||
         ![row.input_tokens, row.output_tokens, row.total_tokens].every(tokenString)) {
@@ -52,8 +60,22 @@
     }
   }
 
+  function validateException(row) {
+    const textFields = ['key_id', 'key_name', 'model', 'channel', 'ip', 'protocol', 'stage', 'upstream_error',
+      'detail', 'upstream_body', 'upstream_request_id', 'request_id', 'upstream_content_type', 'upstream_protocol',
+      'upstream_model', 'upstream_host', 'downstream_reasoning', 'upstream_reasoning'];
+    if (!row || typeof row.id !== 'string' || !positiveID.test(row.id) || typeof row.time !== 'string' ||
+        !/^\d{4}-\d{2}-\d{2}T/.test(row.time) || !Number.isFinite(Date.parse(row.time)) ||
+        !textFields.every(key => row[key] === undefined || typeof row[key] === 'string') ||
+        !['status', 'upstream_status', 'duration_ms'].every(key => row[key] === undefined || Number.isSafeInteger(row[key])) ||
+        !['stream', 'upstream_body_truncated'].every(key => row[key] === undefined || typeof row[key] === 'boolean')) {
+      throw new Error('上游异常记录字段不完整或无效');
+    }
+  }
+
   async function processFile(file, signal, add) {
     let source;
+    let format;
     let upstreamReasoningFromResponse = false;
     let count = 0;
     let lastID = 0n;
@@ -61,11 +83,12 @@
     for await (const line of readLines(file, signal)) {
       const row = JSON.parse(line);
       if (!source) {
-        if (!row || row.format !== format || row.version !== 1 ||
+        if (!row || ![requestFormat, exceptionFormat].includes(row.format) || row.version !== 1 ||
             typeof row.source_id !== 'string' || !/^[0-9a-f]{32}$/.test(row.source_id)) {
           throw new Error('日志格式或版本无效');
         }
         source = row.source_id;
+        format = row.format;
         upstreamReasoningFromResponse = row.upstream_reasoning_source === 'response';
         continue;
       }
@@ -75,17 +98,19 @@
         complete = true;
         continue;
       }
-      validateRow(row);
+      if (format === exceptionFormat) validateException(row);
+      else validateRow(row);
       const id = BigInt(row.id);
       if (id <= lastID) throw new Error('日志记录编号顺序无效');
       lastID = id;
       count++;
       if (add) {
-        if (!upstreamReasoningFromResponse) delete row.upstream_reasoning;
-        add(source, id, row);
+        if (format === requestFormat && !upstreamReasoningFromResponse) delete row.upstream_reasoning;
+        add(format, source, id, row);
       }
     }
     if (!complete) throw new Error('日志文件不完整');
+    return format;
   }
 
   function counters() {
@@ -94,7 +119,7 @@
 
   function newAnalysis() {
     return {
-      seen: new Map(), duplicates: 0, failures: 0, duration: 0n, from: '', to: '',
+      seen: new Map(), seenExceptions: new Map(), formats: new Set(), duplicates: 0, failures: 0, duration: 0n, from: '', to: '',
       total: counters(), days: new Map(), models: new Map(), keys: new Map(), statuses: new Map(),
     };
   }
@@ -187,8 +212,9 @@
     newLogs.push({
       time, keyID, keyLabel,
       row: {
-        time: row.time, key_id: row.key_id, key_name: row.key_name, model: row.model,
+        time: row.time, request_id: row.request_id, key_id: row.key_id, key_name: row.key_name, model: row.model,
         channel: row.channel ?? '', ip: row.ip ?? '', protocol: row.protocol ?? '', status: row.status,
+        upstream_status: row.upstream_status,
         downstream_reasoning: row.downstream_reasoning, upstream_reasoning: row.upstream_reasoning,
         usage_known: row.usage_known, input_tokens: row.input_tokens, output_tokens: row.output_tokens,
         total_tokens: row.total_tokens, cached_input_tokens: tokens?.cached?.toString(), duration_ms: row.duration_ms,
@@ -196,7 +222,7 @@
     });
     if (!result.from || timestamp < result.from) result.from = timestamp;
     if (!result.to || timestamp > result.to) result.to = timestamp;
-    if (row.status >= 400) result.failures++;
+    if (row.status >= 400 || row.upstream_error) result.failures++;
     result.duration += BigInt(row.duration_ms);
     addRecord(result.total, tokens);
     addGroup(result.days, day, day, tokens);
@@ -208,6 +234,20 @@
     addGroup(result.statuses, row.status, status, tokens);
   }
 
+  function addException(result, newExceptions, format, source, id, row) {
+    const key = `${format}:${source}`;
+    let seen = result.seenExceptions.get(key);
+    if (!seen) {
+      seen = [];
+      result.seenExceptions.set(key, seen);
+    }
+    if (markSeen(seen, id)) return;
+    const keyID = `${source}:${row.key_id ?? ''}`;
+    const keyLabel = row.key_name && row.key_id ? `${row.key_name} (${row.key_id})`
+      : row.key_name || row.key_id || '（未记录密钥）';
+    newExceptions.push({time: Date.parse(row.time), keyID, keyLabel, row});
+  }
+
   const fileInput = document.getElementById('log-files');
   const status = document.getElementById('status');
   const results = document.getElementById('results');
@@ -215,9 +255,10 @@
   let activeImport = null;
   let analysis = newAnalysis();
   let logs = [];
+  let exceptions = [];
   const expandedUsage = {key: new Set(), model: new Set()};
-  const initialLogView = () => ({key: '', model: '', channel: '', status: '', limit: 20, page: 1});
-  let logView = initialLogView();
+  const initialLogView = () => ({key: '', model: '', channel: '', status: '', stage: '', upstreamStatus: '', limit: 20, page: 1});
+  const logViews = {requests: initialLogView(), exceptions: initialLogView()};
 
   function element(tag, text, className) {
     const node = document.createElement(tag);
@@ -242,7 +283,9 @@
     activeImport = null;
     analysis = newAnalysis();
     logs = [];
-    logView = initialLogView();
+    exceptions = [];
+    logViews.requests = initialLogView();
+    logViews.exceptions = initialLogView();
     expandedUsage.key.clear();
     expandedUsage.model.clear();
     hideBubble();
@@ -340,23 +383,60 @@
     return box;
   }
 
+  function exceptionSummary(entries) {
+    const box = element('section', undefined, 'panel');
+    box.append(panelHeading('上游异常统计'), element('p', `异常总数 ${formatNumber(entries.length)}`));
+    if (!entries.length) return box;
+    const dimensions = [
+      ['渠道', row => row.channel || '（未记录渠道）'],
+      ['上游 HTTP 状态', row => upstreamStatusLabel(row.upstream_status)],
+      ['失败阶段', row => row.stage || '（未记录阶段）'],
+    ];
+    for (const [label, groupKey] of dimensions) {
+      const groups = new Map();
+      for (const {row} of entries) {
+        const key = groupKey(row);
+        groups.set(key, (groups.get(key) || 0) + 1);
+      }
+      const rows = [...groups].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'));
+      const {scroll, body} = makeTable(`按${label}统计上游异常`, [label, '异常数']);
+      for (const [key, count] of rows.slice(0, groupLimit)) {
+        const tr = body.insertRow();
+        tr.insertCell().textContent = key;
+        tr.insertCell().textContent = formatNumber(count);
+      }
+      if (rows.length > groupLimit) box.append(element('p', `${label}显示前 ${groupLimit} 组。`, 'muted'));
+      box.append(scroll);
+    }
+    return box;
+  }
+
   const optionValue = value => `v:${value}`;
   const sortedOptions = values => [...values.entries()].sort((a, b) => a[1].localeCompare(b[1], 'zh-CN'));
 
-  function requestLogs(entries) {
+  function logSection(entries, isException = false) {
     const section = element('section', undefined, 'panel');
-    section.append(panelHeading('请求日志'));
-    const values = { key: new Map(), model: new Map(), channel: new Map(), status: new Map() };
+    section.append(panelHeading(isException ? '上游异常日志' : '请求日志'));
+    const logView = isException ? logViews.exceptions : logViews.requests;
+    const values = { key: new Map(), model: new Map(), channel: new Map(), status: new Map(),
+      stage: new Map(), upstreamStatus: new Map() };
     const recordKey = ({keyID}) => optionValue(keyID);
-    const recordModel = ({row}) => optionValue(row.model);
-    const recordChannel = ({row}) => optionValue(row.channel);
+    const recordModel = ({row}) => optionValue(row.model ?? '');
+    const recordChannel = ({row}) => optionValue(row.channel ?? '');
     const recordStatus = ({row}) => optionValue(row.status);
+    const recordStage = ({row}) => optionValue(row.stage ?? '');
+    const recordUpstreamStatus = ({row}) => optionValue(row.upstream_status ?? 0);
     for (const record of entries) {
       const { keyLabel, row } = record;
       values.key.set(recordKey(record), keyLabel);
       values.model.set(recordModel(record), row.model || '（未记录模型）');
       values.channel.set(recordChannel(record), row.channel || '（未记录渠道）');
-      values.status.set(recordStatus(record), row.status ? String(row.status) : '（未记录状态）');
+      if (isException) {
+        values.stage.set(recordStage(record), row.stage || '（未记录阶段）');
+        values.upstreamStatus.set(recordUpstreamStatus(record), upstreamStatusLabel(row.upstream_status));
+      } else {
+        values.status.set(recordStatus(record), row.status ? String(row.status) : '（未记录状态）');
+      }
     }
     const content = element('div');
     let matches = entries;
@@ -370,6 +450,7 @@
       const start = (page - 1) * limit;
       content.replaceChildren(logPage({
         rows: matches.slice(start, start + limit).map(({row}) => row), page, pages, total: matches.length,
+        exceptions: isException,
         hasPrevious: page > 1, hasNext: page < pages,
         onPrevious: () => { if (page > 1) { logView.page = page - 1; renderPage(); } },
         onNext: () => { if (page < pages) { logView.page = page + 1; renderPage(); } },
@@ -377,17 +458,21 @@
     }
 
     function applyFilters() {
-      const { key, model, channel, status } = logView;
-      matches = key || model || channel || status ? entries.filter(record =>
+      const { key, model, channel, status, stage, upstreamStatus } = logView;
+      matches = key || model || channel || status || stage || upstreamStatus ? entries.filter(record =>
         (!key || recordKey(record) === key) && (!model || recordModel(record) === model) &&
-        (!channel || recordChannel(record) === channel) && (!status || recordStatus(record) === status)) : entries;
+        (!channel || recordChannel(record) === channel) && (!status || recordStatus(record) === status) &&
+        (!stage || recordStage(record) === stage) && (!upstreamStatus || recordUpstreamStatus(record) === upstreamStatus)) : entries;
       renderPage();
     }
 
     section.append(logFilters({
       keys: sortedOptions(values.key), models: sortedOptions(values.model), channels: sortedOptions(values.channel),
-      statuses: sortedOptions(values.status), ...logView,
-      onApply: filters => { logView = {...filters, page: 1}; applyFilters(); },
+      ...logView,
+      statuses: isException ? undefined : sortedOptions(values.status),
+      stages: isException ? sortedOptions(values.stage) : undefined,
+      upstreamStatuses: isException ? sortedOptions(values.upstreamStatus) : undefined,
+      onApply: filters => { Object.assign(logView, filters, {page: 1}); applyFilters(); },
     }), content);
     applyFilters();
     return section;
@@ -404,6 +489,7 @@
     // Keep prior results available if this batch cannot be merged completely.
     const result = structuredClone(analysis);
     const newLogs = [];
+    const newExceptions = [];
     let imported = 0;
     let failed = 0;
     for (const file of files) {
@@ -418,7 +504,11 @@
       }
       if (signal.aborted) return;
       try {
-        await processFile(file, signal, (source, id, row) => addRow(result, newLogs, source, id, row));
+        const format = await processFile(file, signal, (rowFormat, source, id, row) => {
+          if (rowFormat === requestFormat) addRow(result, newLogs, source, id, row);
+          if (rowFormat === exceptionFormat || row.upstream_error) addException(result, newExceptions, rowFormat, source, id, row);
+        });
+        result.formats.add(format);
       } catch {
         if (signal.aborted) return;
         activeImport = null;
@@ -437,15 +527,21 @@
     }
     analysis = result;
     if (newLogs.length) logs = logs.concat(newLogs).sort((a, b) => b.time - a.time);
-    const message = `本次导入 ${imported} 个文件，累计 ${formatNumber(result.total.requests)} 条请求。`;
+    if (newExceptions.length) exceptions = exceptions.concat(newExceptions).sort((a, b) => b.time - a.time);
+    const message = `本次导入 ${imported} 个文件，累计 ${formatNumber(result.total.requests)} 条请求、${formatNumber(exceptions.length)} 条上游异常。`;
     setStatus(failed ? `${message} 已跳过 ${failed} 个无效或无法读取的文件。` : message, failed > 0);
     hideBubble();
-    results.replaceChildren(summary(result));
+    results.replaceChildren();
+    const hasExceptions = exceptions.length > 0 || result.formats.has(exceptionFormat);
+    const appendExceptions = () => results.append(exceptionSummary(exceptions), logSection(exceptions, true));
+    if (focusExceptions && hasExceptions) appendExceptions();
+    if (result.formats.has(requestFormat)) results.append(summary(result));
     if (result.total.requests) {
       results.append(groupedUsage('按密钥统计', result.keys, 'key'), groupedUsage('按模型统计', result.models, 'model'),
         breakdown('按日期（UTC）', '日期', result.days, (a, b) => b.label.localeCompare(a.label)),
-        breakdown('按 HTTP 状态', '状态', result.statuses), requestLogs(logs));
+        breakdown('按 HTTP 状态', '状态', result.statuses), logSection(logs));
     }
+    if (!focusExceptions && hasExceptions) appendExceptions();
     results.hidden = false;
   }
 

@@ -64,14 +64,14 @@
     responses:'OpenAI Responses', anthropic_messages:'Anthropic Messages', anthropic:'Anthropic', gemini:'Gemini'
   };
   const reasoning = value => value === 'unspecified' ? '未指定' : value === 'unknown' ? '未知' : value || '—';
-  const logHeadings = Object.freeze(['时间', 'IP', '密钥', '模型', '上游渠道', '协议', '下游思考等级', '上游返回思考等级', '状态', '输入 Token', '缓存命中', '输出 Token', '合计 Token', '耗时(ms)']);
+  const logHeadings = Object.freeze(['时间', '请求 ID', 'IP', '密钥', '模型', '上游渠道', '协议', '下游思考等级', '上游返回思考等级', '状态', '输入 Token', '缓存命中', '输出 Token', '合计 Token', '耗时(ms)', '上游 HTTP 状态']);
   function logCells(row) {
     const usage = value => row.usage_known ? token(value ?? 0) : '未知';
     const protocol = Object.hasOwn(protocols, row.protocol) ? protocols[row.protocol] : row.protocol;
-    return [row.time, row.ip, row.key_name || row.key_id, row.model || '—', row.channel || '—',
+    return [row.time, row.request_id || '—', row.ip, row.key_name || row.key_id, row.model || '—', row.channel || '—',
       protocol || '—', reasoning(row.downstream_reasoning), row.upstream_reasoning || '未报告', row.status,
       usage(row.input_tokens), row.usage_known ? token(row.cached_input_tokens) : '未知',
-      usage(row.output_tokens), usage(row.total_tokens), grouped(row.duration_ms)];
+      usage(row.output_tokens), usage(row.total_tokens), grouped(row.duration_ms), row.upstream_status || '—'];
   }
 
   function element(tag, text, className) {
@@ -184,7 +184,7 @@
   }
 
   function logFilters({keys, models, channels, key = '', model = '', channel = '', limit = 20,
-    onApply, statuses, status = ''}) {
+    onApply, statuses, status = '', stages, stage = '', upstreamStatuses, upstreamStatus = ''}) {
     const form = element('form', null, 'filters usage-log-filters');
     function filter(label, all, choices, current) {
       const options = [['', all], ...choices];
@@ -197,6 +197,8 @@
     const modelInput = filter('模型筛选', '全部模型', models, model);
     const channelInput = filter('上游渠道筛选', '全部上游渠道', channels, channel);
     const statusInput = statuses && filter('状态筛选', '全部状态', statuses, status);
+    const stageInput = stages && filter('异常阶段筛选', '全部异常阶段', stages, stage);
+    const upstreamStatusInput = upstreamStatuses && filter('上游 HTTP 状态筛选', '全部上游 HTTP 状态', upstreamStatuses, upstreamStatus);
     const pageSize = filterSelect('每页条数', [20, 50, 100].map(n => [String(n), `${n} 条/页`]), String(limit));
     const apply = element('button', '筛选', 'primary');
     apply.type = 'submit';
@@ -204,16 +206,25 @@
     form.addEventListener('submit', event => {
       event.preventDefault();
       onApply({key: keyInput.value, model: modelInput.value, channel: channelInput.value,
-        status: statusInput?.value ?? '', limit: Number(pageSize.value)});
+        status: statusInput?.value ?? '', stage: stageInput?.value ?? '',
+        upstreamStatus: upstreamStatusInput?.value ?? '', limit: Number(pageSize.value)});
     });
     return form;
   }
 
-  function logPage({rows, page, hasPrevious, hasNext, onPrevious, onNext, total, pages}) {
+  function logPage({rows, page, hasPrevious, hasNext, onPrevious, onNext, total, pages, exceptions = false}) {
     const content = element('div');
-    const {wrapper, body} = makeTable(logHeadings, '请求日志', 'log-table');
-    for (const row of rows) appendRow(body, logCells(row));
-    if (!rows.length) noticeRow(body, '没有符合条件的请求。', logHeadings.length);
+    const {wrapper, body} = exceptions
+      ? makeTable(exceptionHeadings, '上游异常', 'exception-table')
+      : makeTable(logHeadings, '请求日志', 'log-table');
+    for (const row of rows) {
+      if (exceptions) appendException(body, row);
+      else appendRow(body, logCells(row));
+    }
+    if (!rows.length) {
+      noticeRow(body, exceptions ? '没有符合条件的上游异常。' : '没有符合条件的请求。',
+        exceptions ? exceptionHeadings.length : logHeadings.length);
+    }
     const pager = element('div', null, 'pagination usage-log-pager');
     function pageButton(label, enabled, onClick) {
       const button = element('button', label);
@@ -228,6 +239,54 @@
     pager.append(pageButton('上一页', hasPrevious, onPrevious), position, pageButton('下一页', hasNext, onNext));
     content.append(wrapper, pager);
     return content;
+  }
+
+  const exceptionHeadings = ['时间', '密钥', '模型', '上游渠道', '异常阶段', '上游 HTTP 状态', '上游异常', '详情'];
+  const shown = value => value === undefined || value === null || value === '' ? '—' : String(value);
+  const upstreamStatusLabel = value => Number(value) ? String(value) : '未收到 HTTP 状态';
+  function appendException(body, row) {
+    const toggle = element('button', '查看详情');
+    toggle.type = 'button';
+    toggle.setAttribute('aria-expanded', 'false');
+    const summary = appendRow(body, [shown(row.time), shown(row.key_name || row.key_id), shown(row.model),
+      shown(row.channel), shown(row.stage), upstreamStatusLabel(row.upstream_status), shown(row.upstream_error), toggle]);
+    summary.cells[6].className = 'exception-error';
+    let detail;
+    toggle.addEventListener('click', () => {
+      if (detail) {
+        detail.remove();
+        detail = null;
+        toggle.textContent = '查看详情';
+        toggle.setAttribute('aria-expanded', 'false');
+        return;
+      }
+      detail = element('tr');
+      const cell = detail.insertCell();
+      cell.colSpan = exceptionHeadings.length;
+      cell.className = 'exception-detail';
+      const fields = [
+        ['请求 ID', row.request_id], ['上游请求 ID', row.upstream_request_id], ['客户端 IP', row.ip],
+        ['密钥 ID', row.key_id], ['下游协议', row.protocol], ['下游 HTTP 状态', row.status || null],
+        ['下游思考等级', row.downstream_reasoning], ['上游返回思考等级', row.upstream_reasoning],
+        ['上游协议', row.upstream_protocol], ['上游模型', row.upstream_model], ['上游主机', row.upstream_host],
+        ['流式请求', typeof row.stream === 'boolean' ? (row.stream ? '是' : '否') : null],
+        ['耗时 (ms)', row.duration_ms], ['上游 Content-Type', row.upstream_content_type], ['详情', row.detail],
+      ];
+      const list = element('dl');
+      for (const [label, value] of fields) list.append(element('dt', label), element('dd', shown(value)));
+      cell.append(list, element('h3', row.upstream_body_truncated ? '上游响应正文（已截断）' : '上游响应正文'));
+      if (row.upstream_body) {
+        const pre = element('pre', row.upstream_body, 'exception-body');
+        pre.tabIndex = 0;
+        pre.setAttribute('aria-label', '上游响应正文');
+        cell.append(pre);
+      } else {
+        cell.append(element('p', '未记录正文。', 'muted'));
+      }
+      summary.after(detail);
+      toggle.textContent = '收起详情';
+      toggle.setAttribute('aria-expanded', 'true');
+    });
   }
 
   let bubble;
@@ -308,5 +367,5 @@
   window.addEventListener('resize', positionBubble);
 
   window.UsageDisplay = Object.freeze({token, percent, integer, grouped, parseJSON, totals, logHeadings, logCells,
-    usageTable, logFilters, logPage, bubbleVisible: () => Boolean(activeTrigger?.isConnected), hideBubble});
+    usageTable, logFilters, logPage, upstreamStatusLabel, bubbleVisible: () => Boolean(activeTrigger?.isConnected), hideBubble});
 })();

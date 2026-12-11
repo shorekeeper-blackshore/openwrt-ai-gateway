@@ -14,12 +14,15 @@ const pages = {
   keys: ['下游密钥', '管理客户端访问权限与模型白名单'],
   usage: ['用量统计', '按下游密钥和模型查看请求、Token 和缓存用量'],
   logs: ['请求日志', '查询请求记录'],
+  'upstream-errors': ['上游异常日志', '查询上游失败和响应详情'],
   'ip-access': ['IP 黑白名单', '管理全局下游 API 的来源 IP 访问限制'],
   settings: ['设置', '管理日志保留和数据清理']
 };
 const protocols = { chat:'OpenAI Chat', responses:'OpenAI Responses', anthropic:'Anthropic', gemini:'Gemini' };
+const initialLogView = () => ({key:'', model:'', channel:'', stage:'', upstreamStatus:'', limit:50,
+  cursors:[''], models:[], channels:[], stages:[], upstreamStatuses:[]});
 const state = { page:sessionStorage.getItem('admin-page') || 'dashboard', config:null, generation:0, period:'today', from:'', to:'',
-  logKey:'', logModel:'', logChannel:'', logModels:[], logChannels:[], limit:50, cursors:[''],
+  logs:initialLogView(), 'upstream-errors':initialLogView(),
   routes:{ query:'', page:1, size:20 }, reasoning:{ source:'', drafts:new Map(), pending:null },
   expandedUsage:{ key:new Set(), model:new Set() } };
 if (!Object.hasOwn(pages,state.page)) state.page='dashboard';
@@ -34,7 +37,7 @@ function canAutoRefresh() {
 }
 const num = n => Number(n || 0).toLocaleString('zh-CN');
 const { token:tokenNum, integer:tokenInteger, grouped:groupedInteger, percent:cachePercent, totals:usageTotals,
-  parseJSON:parseTokenResponse, usageTable, logFilters, logPage, hideBubble, bubbleVisible } = window.UsageDisplay;
+  parseJSON:parseTokenResponse, usageTable, logFilters, logPage, upstreamStatusLabel, hideBubble, bubbleVisible } = window.UsageDisplay;
 const path = (collection,id) => `/${collection}/${encodeURIComponent(id)}`;
 const defaultPublicModelID = (channelID,upstreamModelID) => `${channelID}-${upstreamModelID}`.replace(/[^a-zA-Z0-9_.:-]+/g,'-').slice(0,128);
 async function api(endpoint, method='GET', body, signal) {
@@ -64,7 +67,8 @@ function showLogin() {
   state.config = null;
   state.routes = { query:'', page:1, size:20 };
   state.reasoning = { source:'', drafts:new Map(), pending:null };
-  Object.assign(state,{logKey:'', logModel:'', logChannel:'', logModels:[], logChannels:[], cursors:['']});
+  state.logs = initialLogView();
+  state['upstream-errors'] = initialLogView();
   hideBubble();
   setMenuOpen(false);
   $('app').hidden = true;
@@ -332,14 +336,15 @@ function routeEditor(row) {
   editor(row ? '编辑模型路由' : '新增模型路由',[
     field('id','公开模型 ID',r.id,{required:true,readOnly:!!row,help:row ? '' : '默认按“上游渠道-上游模型”生成，可自行修改。'}),
     field('channel_id','上游渠道',r.channel_id,{options:[['','请选择'],...state.config.channels.map(c=>[c.id,c.name || c.id])],required:true}),
-    field('upstream_model','上游模型',r.upstream_model,{required:true,help:row ? '' : '选择渠道后自动扫描，可输入模型 ID 或名称查找，也可手动填写。'}),
+    field('upstream_model','上游模型',r.upstream_model,{required:true,help:'选择渠道后自动扫描，可输入模型 ID 或名称查找，也可手动填写。'}),
     field('capabilities','能力列表',(r.capabilities || []).join('\n'),{textarea:true,help:'每行一个能力，可留空'}),
     field('enabled','启用',r.enabled ?? true,{type:'checkbox'})
   ],async () => api(path('models',value('id').trim()),'PUT',{channel_id:value('channel_id'),upstream_model:value('upstream_model'),capabilities:listValue('capabilities'),enabled:value('enabled')}));
+  const {elements} = $('editor-form');
+  const channel = elements.namedItem('channel_id');
+  const upstream = elements.namedItem('upstream_model');
   if (!row) {
-    const id = $('editor-form').elements.namedItem('id');
-    const channel = $('editor-form').elements.namedItem('channel_id');
-    const upstream = $('editor-form').elements.namedItem('upstream_model');
+    const id = elements.namedItem('id');
     let previous = '';
     const refreshDefault = () => {
       const channelID = channel.value;
@@ -350,8 +355,8 @@ function routeEditor(row) {
     };
     channel.addEventListener('change',refreshDefault);
     upstream.addEventListener('input',refreshDefault);
-    upstreamModelSuggestions(channel,upstream);
   }
+  upstreamModelSuggestions(channel,upstream);
 }
 function upstreamModelSuggestions(channel, input) {
   const dialog = $('editor');
@@ -366,7 +371,7 @@ function upstreamModelSuggestions(channel, input) {
   input.parentElement.append(suggestions,status);
   let pending;
   dialog.addEventListener('close',()=>pending?.abort(),{once:true});
-  channel.addEventListener('change',async () => {
+  async function refreshSuggestions() {
     pending?.abort();
     suggestions.replaceChildren();
     const id = channel.value;
@@ -393,7 +398,9 @@ function upstreamModelSuggestions(channel, input) {
     } catch (error) {
       if (active()) status.textContent = `扫描失败：${error.message}。仍可手动填写。`;
     }
-  });
+  }
+  channel.addEventListener('change',refreshSuggestions);
+  refreshSuggestions();
 }
 function localDateTime(dateString) {
   if (!dateString) return '';
@@ -843,30 +850,40 @@ function usagePanels(rows,periodLabel='') {
     return details;
   });
 }
-async function logsPage(includeFilters=false) {
+async function logsPage(page, includeFilters=false) {
   const generation = state.generation;
-  const query = new URLSearchParams({limit:state.limit});
-  const params = { key_id:state.logKey, model:state.logModel, channel:state.logChannel, before:state.cursors.at(-1) };
+  const exceptions = page === 'upstream-errors';
+  const view = state[page];
+  const query = new URLSearchParams({limit:view.limit});
+  const params = {key_id:view.key, model:view.model, channel:view.channel, before:view.cursors.at(-1)};
+  if (exceptions) Object.assign(params, {stage:view.stage, upstream_status:view.upstreamStatus});
   for (const [key,value] of Object.entries(params)) if (value) query.set(key,value);
   if (includeFilters) query.set('include_filters','1');
-  const result = await api('/logs?'+query);
+  const result = await api(`/${page}?${query}`);
   if (includeFilters && generation === state.generation) {
-    state.logModels = result.models || [];
-    state.logChannels = result.channels || [];
+    view.models = result.models || [];
+    view.channels = result.channels || [];
+    view.stages = result.stages || [];
+    view.upstreamStatuses = result.upstream_statuses || [];
   }
 
-  const box = panel('请求日志');
+  const choices = values => values.map(value => [value,value]);
+  let actions;
+  if (!exceptions) {
+    actions = el('div', null, 'actions');
+    actions.append(logExportControl(page, '导出日志'), logAnalysisControl());
+  }
+  const box = panel(pages[page][0], actions);
   box.append(logFilters({
+    ...view,
     keys:(state.config?.keys || []).map(k => [k.id,k.name || k.id]),
-    models:state.logModels.map(name => [name,name]),
-    channels:state.logChannels.map(name => [name,name]),
-    key:state.logKey,
-    model:state.logModel,
-    channel:state.logChannel,
-    limit:state.limit,
-    onApply({key,model,channel,limit}) {
-      Object.assign(state,{logKey:key, logModel:model, logChannel:channel, limit:Number(limit), cursors:['']});
-      return navigate('logs');
+    models:choices(view.models),
+    channels:choices(view.channels),
+    stages:exceptions ? choices(view.stages) : undefined,
+    upstreamStatuses:exceptions ? view.upstreamStatuses.map(value => [String(value),upstreamStatusLabel(value)]) : undefined,
+    onApply(filters) {
+      Object.assign(view, filters, {cursors:['']});
+      return navigate(page);
     }
   }));
 
@@ -875,16 +892,17 @@ async function logsPage(includeFilters=false) {
   const nextCursor = result.next_before || '';
   data.append(el('p',`日志存储：${num(result.bytes)} 字节`,'muted'),logPage({
     rows:result.rows || [],
-    page:state.cursors.length,
-    hasPrevious:state.cursors.length > 1,
+    exceptions,
+    page:view.cursors.length,
+    hasPrevious:view.cursors.length > 1,
     hasNext:Boolean(nextCursor),
     onPrevious() {
-      state.cursors.pop();
-      return navigate('logs');
+      view.cursors.pop();
+      return navigate(page);
     },
     onNext() {
-      state.cursors.push(nextCursor);
-      return navigate('logs');
+      view.cursors.push(nextCursor);
+      return navigate(page);
     }
   }));
   box.append(data);
@@ -894,7 +912,7 @@ function clearLogs(){
   editor('清理日志',[field('before','清理此时间之前的记录（可选）','',{type:'datetime-local',help:'留空将清理全部请求日志。'})],async()=>{
     const before=value('before'); if(!confirm('确定清理日志？此操作不可撤销。')) throw new Error('已取消清理');
     const query=before ? '?'+new URLSearchParams({before:new Date(before).toISOString()}) : '';
-    await api('/logs'+query,'DELETE'); state.cursors=[''];
+    await api('/logs'+query,'DELETE'); state.logs.cursors=[''];
   });
 }
 // Key edits are staged locally; preview the canonical address and range until the server saves them.
@@ -1124,25 +1142,48 @@ function ipAccessEditor(initialPolicy,{persist,generation}={}) {
     return payload();
   }};
 }
+function linkInNewTab(href, label) {
+  const link = el('a', label);
+  link.href = href;
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  return link;
+}
+function buttonInNewTab(href, label) {
+  const control = el('button', label);
+  control.type = 'button';
+  control.addEventListener('click', () => window.open(href, '_blank', 'noopener,noreferrer'));
+  return control;
+}
+function logExportControl(page, label, createControl = linkInNewTab) {
+  return createControl(`/api/admin/${page}/export`, label);
+}
+function logAnalysisControl(exceptions = false, label = '离线分析', createControl = linkInNewTab) {
+  const href = exceptions ? '/analysis.html?view=upstream-errors' : '/analysis.html';
+  return createControl(href, label);
+}
 function settingsPage(){
   const box=panel('自动清理'); const f=el('form'); const r=state.config.retention || {};
   const managedHint = '此项由 LuCI 或服务启动参数管理。';
+  const sizeHint = '输入字节数，或加 K、M、G 后缀（不区分大小写），例如 8M。';
   f.append(
     field('max_age_days', '日志明细保留天数', r.max_age_days || '', {
       type: 'number', min: 0, readOnly: r.age_managed,
       placeholder: r.age_managed ? '' : '填写 1 到 365，留空或填 0 关闭按天数清理。',
       help: r.age_managed ? `${r.max_age_days ? '' : '已关闭按天数清理。'}${managedHint}` : ''
     }),
-    field('max_bytes', '日志明细存储上限', r.max_bytes, {
+    field('max_bytes', '请求日志存储上限', r.max_bytes, {
       required: true, readOnly: r.size_managed,
-      placeholder: r.size_managed ? '' : '可加 1024 进制的 K、M、G 后缀，例如 1M',
-      help: r.size_managed ? managedHint : ''
+      help: r.size_managed ? managedHint : sizeHint
+    }),
+    field('upstream_error_log_max_bytes', '上游异常日志存储上限', r.upstream_error_log_max_bytes, {
+      required: true, help: sizeHint
     })
   );
   if (!r.age_managed && f.elements.namedItem('max_age_days')) f.elements.namedItem('max_age_days').max = 365;
   const submit = el('button', '保存设置', 'primary');
   submit.type = 'submit';
-  if (!r.age_managed || !r.size_managed) f.append(submit);
+  f.append(submit);
   f.addEventListener('submit', async e => {
     e.preventDefault();
     submit.disabled = true;
@@ -1150,6 +1191,7 @@ function settingsPage(){
       const payload = {};
       if (!r.age_managed) payload.max_age_days = f.elements.namedItem('max_age_days').value || null;
       if (!r.size_managed) payload.max_bytes = f.elements.namedItem('max_bytes').value.trim();
+      payload.upstream_error_log_max_bytes = f.elements.namedItem('upstream_error_log_max_bytes').value.trim();
       await api('/retention', 'PUT', payload);
       await navigate('settings');
       notice('设置已保存');
@@ -1172,20 +1214,14 @@ function settingsPage(){
   const logs = panel('请求日志');
   logs.append(button('清理日志', clearLogs, 'danger'));
   const tools = panel('日志导出与分析');
-  const download = button('下载当前保留日志', () => {
-    const link = el('a');
-    link.href = '/api/admin/logs/export';
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    link.click();
-  }, 'primary');
-  const analysis = el('a', '打开离线日志分析');
-  analysis.href = '/analysis.html';
-  analysis.target = '_blank';
-  analysis.rel = 'noopener noreferrer';
-  const links = el('div', null, 'actions');
-  links.append(download, analysis);
-  tools.append(links);
+  const logActions = el('div', null, 'log-tools-grid');
+  logActions.append(
+    logExportControl('logs', '导出请求日志', buttonInNewTab),
+    logAnalysisControl(false, '请求日志离线分析', buttonInNewTab),
+    logExportControl('upstream-errors', '导出上游异常日志', buttonInNewTab),
+    logAnalysisControl(true, '上游异常日志离线分析', buttonInNewTab)
+  );
+  tools.append(logActions);
   const wrap = el('div');
   wrap.append(box, usage, logs, tools);
   return wrap;
@@ -1195,7 +1231,7 @@ async function refreshData() {
   const generation = state.generation;
   const content = $('content');
   try {
-    const view = await (page === 'dashboard' ? dashboard() : page === 'usage' ? usagePage() : logsPage());
+    const view = await (page === 'dashboard' ? dashboard() : page === 'usage' ? usagePage() : logsPage(page));
     if (generation !== state.generation || !canAutoRefresh()) return;
     const current = content.querySelector('[data-refresh-data]');
     const next = view.matches('[data-refresh-data]') ? view : view.querySelector('[data-refresh-data]');
@@ -1211,7 +1247,8 @@ async function refreshData() {
 async function navigate(page,{refreshLogFilters=false}={}){
   navigating = true;
   if (!Object.hasOwn(pages,page)) page='dashboard';
-  const includeLogFilters = page === 'logs' && (refreshLogFilters || state.page !== 'logs');
+  const isLogPage = page === 'logs' || page === 'upstream-errors';
+  const includeLogFilters = isLogPage && (refreshLogFilters || state.page !== page);
   state.page=page; sessionStorage.setItem('admin-page',page);
   const generation=++state.generation; notice();
   hideBubble();
@@ -1233,7 +1270,7 @@ async function navigate(page,{refreshLogFilters=false}={}){
       if (generation === state.generation) $('content').replaceChildren(reasoningPage(data));
       return;
     }
-    const node=await (page==='dashboard'?dashboard():page==='usage'?usagePage():page==='logs'?logsPage(includeLogFilters):page==='settings'?settingsPage():listPage(page));
+    const node=await (page==='dashboard'?dashboard():page==='usage'?usagePage():isLogPage?logsPage(page,includeLogFilters):page==='settings'?settingsPage():listPage(page));
     if(generation===state.generation)$('content').replaceChildren(node);
   } catch(e){if(generation===state.generation){$('content').replaceChildren();notice(e.message,true);}}
   finally { if (generation === state.generation) navigating = false; }

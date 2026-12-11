@@ -29,7 +29,7 @@ func ConvertResponseWithOptions(from, to Protocol, body []byte, model string, op
 		return nil, Usage{}, upstreamPayload("invalid JSON provider response: " + err.Error())
 	}
 	usage := usageOf(from, root)
-	if root["error"] != nil {
+	if root["error"] != nil || (from == OpenAIResponses && (root["status"] == "failed" || root["status"] == "cancelled")) {
 		return nil, usage, NormalizeError(from, 0, body)
 	}
 	opts.observeReasoning(from, root)

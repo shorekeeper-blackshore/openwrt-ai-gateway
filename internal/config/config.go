@@ -71,7 +71,7 @@ func Open(dir string) (*Store, error) {
 	}
 	s := &Store{path: filepath.Join(dir, "config.json"), data: Data{
 		Channels: []Channel{}, Models: []Model{}, Keys: []Key{},
-		Retention: Retention{MaxAgeDays: 7, MaxBytes: 1 << 20},
+		Retention: Retention{MaxAgeDays: 7, MaxBytes: 1 << 20, UpstreamErrorLogMaxBytes: DefaultUpstreamErrorLogMaxBytes},
 		IPAccess:  IPAccess{Mode: "off", Blacklist: []IPAccessEntry{}, Whitelist: []IPAccessEntry{}},
 	}}
 	b, err := os.ReadFile(s.path)

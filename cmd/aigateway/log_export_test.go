@@ -17,6 +17,7 @@ import (
 
 	"aigateway/internal/admin"
 	"aigateway/internal/config"
+	"aigateway/internal/gateway"
 	"aigateway/internal/meter"
 )
 
@@ -52,14 +53,25 @@ func TestLogExportAndAnonymousAnalysis(t *testing.T) {
 			Protocol: "chat", Status: 200, UsageKnown: i%2 == 0, InputTokens: 9007199254740993,
 			OutputTokens: 2, Duration: 125 * time.Millisecond,
 		}
+		var failure *gateway.UpstreamFailure
+		var requestID string
 		switch i {
 		case 0, 2:
 			cached := int64(i/2) * row.InputTokens
 			row.CachedInputTokens, row.Channel, row.Model = &cached, "历史 渠道", "alpha"
 		case 3:
 			row.Channel = "历史 渠道"
+			row.Status, row.UpstreamStatus, requestID = 502, 429, "gateway-request-id"
+			failure = &gateway.UpstreamFailure{Stage: "http_status", Summary: "Upstream returned HTTP 429 Too Many Requests", Detail: "diagnostic detail", Body: "private test diagnostic", BodyTruncated: true, RequestID: "upstream-request-id", ContentType: "text/plain", Protocol: "chat", Model: "provider-model", Host: "provider.invalid", Stream: true}
+		case 4:
+			failure = &gateway.UpstreamFailure{Stage: "transport", Summary: "Upstream request failed"}
 		}
-		if err := ledger.Add(row); err != nil {
+		if err := newMetrics(ledger, cfg).record(gateway.Record{
+			Time: row.Time, KeyID: row.KeyID, KeyName: row.KeyName, Model: row.Model, Channel: row.Channel, IP: row.IP,
+			Status: row.Status, UpstreamStatus: row.UpstreamStatus, Protocol: row.Protocol, Duration: row.Duration,
+			Known: row.UsageKnown, Input: row.InputTokens, Output: row.OutputTokens, CachedInputTokens: row.CachedInputTokens,
+			RequestID: requestID, UpstreamFailure: failure,
+		}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -80,6 +92,12 @@ func TestLogExportAndAnonymousAnalysis(t *testing.T) {
 		return resp
 	}
 	const export = "/api/admin/logs/export"
+	const upstream = "/api/admin/upstream-errors"
+	for _, path := range []string{upstream, upstream + "/export"} {
+		if resp := get(path); resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("anonymous upstream log response: %d", resp.StatusCode)
+		}
+	}
 	unauthenticated := get(export)
 	deniedBody, err := io.ReadAll(unauthenticated.Body)
 	if err != nil || unauthenticated.StatusCode != http.StatusUnauthorized || unauthenticated.Header.Get("Content-Disposition") != "" || strings.Contains(string(deniedBody), "log-key-id") {
@@ -130,6 +148,23 @@ func TestLogExportAndAnonymousAnalysis(t *testing.T) {
 	page = getPage(filtered + "&before=" + page.NextBefore)
 	if len(page.Rows) != 1 || page.Rows[0].ID != "1" || page.NextBefore != "" || page.Rows[0].CachedInputTokens == nil || *page.Rows[0].CachedInputTokens != 0 {
 		t.Fatalf("wrong second filtered page: %+v", page)
+	}
+	getUpstream := func(query string) admin.UpstreamErrorPage {
+		t.Helper()
+		resp := get(upstream + query)
+		var page admin.UpstreamErrorPage
+		if err := json.NewDecoder(resp.Body).Decode(&page); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("upstream logs response %d: %v", resp.StatusCode, err)
+		}
+		return page
+	}
+	failures := getUpstream("?limit=1&include_filters=1")
+	if len(failures.Rows) != 1 || failures.Rows[0].ID != "2" || failures.NextBefore != "2" || failures.Bytes == 0 || fmt.Sprint(failures.Statuses) != "[0 429]" || strings.Join(failures.Stages, ",") != "http_status,transport" {
+		t.Fatalf("wrong upstream log page: %+v", failures)
+	}
+	failures = getUpstream("?before=2&stage=http_status&upstream_status=429&key_id=log-key-id&model=demo")
+	if len(failures.Rows) != 1 || failures.Rows[0].ID != "1" || failures.Rows[0].Status != 502 || failures.Rows[0].UpstreamStatus != 429 || failures.NextBefore != "" || failures.Rows[0].RequestID != "gateway-request-id" || failures.Rows[0].UpstreamRequestID != "upstream-request-id" || failures.Rows[0].Body != "private test diagnostic" {
+		t.Fatalf("wrong filtered upstream log page: %+v", failures)
 	}
 	usageResp := get("/api/admin/usage?period=custom&from=" + day + "&to=" + day)
 	var usage struct {
@@ -195,6 +230,16 @@ func TestLogExportAndAnonymousAnalysis(t *testing.T) {
 			if row.ID != fmt.Sprint(i+1) || row.KeyID != "log-key-id" || row.KeyName != "log-key-name" || row.Model != model || row.IP != "192.0.2.1" || row.UsageKnown != (i%2 == 0) || row.InputTokens != 9007199254740993 || row.TotalTokens != 9007199254740995 || row.DurationMS != 125 {
 				t.Fatalf("wrong row %d: %+v", i, row)
 			}
+			if i == 3 {
+				if row.Status != 502 || row.UpstreamStatus != 429 || row.RequestID != "gateway-request-id" {
+					t.Fatalf("wrong upstream error fields: %+v", row)
+				}
+			} else if row.UpstreamStatus != 0 {
+				t.Fatalf("unexpected upstream error fields on row %d: %+v", i, row)
+			}
+			if strings.Contains(string(scanner.Bytes()), `"upstream_error"`) || strings.Contains(string(scanner.Bytes()), "private test diagnostic") {
+				t.Fatal("unexpected diagnostic in request export")
+			}
 			if strings.Contains(string(scanner.Bytes()), password) || strings.Contains(string(scanner.Bytes()), hash) {
 				t.Fatal("unexpected credential in export")
 			}
@@ -211,4 +256,34 @@ func TestLogExportAndAnonymousAnalysis(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	resp := get(upstream + "/export?stage=nonexistent")
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Cache-Control") != "no-store" || !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/x-ndjson") || !strings.Contains(resp.Header.Get("Content-Disposition"), "upstream-errors") {
+		t.Fatalf("unexpected upstream export response: %d %v", resp.StatusCode, resp.Header)
+	}
+	dec := json.NewDecoder(resp.Body)
+	var header struct {
+		Format   string `json:"format"`
+		Version  int    `json:"version"`
+		SourceID string `json:"source_id"`
+	}
+	if err := dec.Decode(&header); err != nil || header.Format != "ai-gateway-upstream-errors" || header.Version != 1 || len(header.SourceID) != 32 || header.SourceID == sourceID {
+		t.Fatalf("unexpected upstream manifest: %+v, %v", header, err)
+	}
+	for _, expectedID := range []string{"1", "2"} {
+		var row admin.ExportUpstreamErrorRecord
+		if err := dec.Decode(&row); err != nil || row.ID != expectedID || row.Summary == "" {
+			t.Fatalf("wrong upstream export row: %+v, %v", row, err)
+		}
+		if expectedID == "1" && (row.Detail != "diagnostic detail" || row.Body != "private test diagnostic" || !row.BodyTruncated || !row.Stream || row.UpstreamModel != "provider-model" || row.Host != "provider.invalid" || row.ContentType != "text/plain" || row.UpstreamProtocol != "chat") {
+			t.Fatalf("missing diagnostic fields: %+v", row)
+		}
+	}
+	var end struct {
+		End  bool `json:"end"`
+		Rows int  `json:"rows"`
+	}
+	if err := dec.Decode(&end); err != nil || !end.End || end.Rows != 2 || dec.Decode(&struct{}{}) != io.EOF {
+		t.Fatalf("wrong upstream export trailer: %+v, %v", end, err)
+	}
+
 }

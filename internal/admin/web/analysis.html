@@ -7,17 +7,17 @@
   <title>AI 网关 · 离线日志分析</title>
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <link rel="stylesheet" href="style.css?v=usage-unknown-last">
-  <link rel="stylesheet" href="usage-shared.css?v=usage-unknown-last">
+  <link rel="stylesheet" href="usage-shared.css?v=upstream-errors">
   <link rel="stylesheet" href="analysis.css?v=usage-unknown-last">
-  <script src="usage-shared.js?v=usage-unknown-last" defer></script>
-  <script src="analysis.js?v=usage-unknown-last" defer></script>
+  <script src="usage-shared.js?v=upstream-errors" defer></script>
+  <script src="analysis.js?v=upstream-error-analysis" defer></script>
 </head>
 <body>
   <main class="analysis-page">
     <header class="page-header">
       <div>
-        <h1>离线日志分析</h1>
-        <p class="muted">从管理控制台的设置页下载日志，再选择一个或多个 NDJSON 文件。分析在浏览器内完成，数据会在清空或离开页面时移除。</p>
+        <h1 id="analysis-title">离线日志分析</h1>
+        <p class="muted">可导入管理控制台导出的请求日志和上游异常 NDJSON 文件。分析在浏览器内完成，数据会在清空或离开页面时移除。</p>
       </div>
     </header>
     <section class="panel" aria-labelledby="import-title">

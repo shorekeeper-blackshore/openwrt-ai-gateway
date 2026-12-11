@@ -43,6 +43,20 @@ main { padding:32px; min-width:0; max-width:1600px; }
 .panel { background:white; border:1px solid var(--line); border-radius:10px; padding:19px; margin-bottom:18px; }
 .toolbar { display:flex; align-items:center; gap:10px; justify-content:space-between; flex-wrap:wrap; margin-bottom:16px; }
 .actions,.filters { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.log-tools-grid {
+  display:grid;
+  grid-template-columns:repeat(2, minmax(0, 1fr));
+  grid-auto-rows:1fr;
+  gap:8px;
+  max-width:30rem;
+}
+.log-tools-grid > button {
+  display:grid;
+  place-items:center;
+  min-height:44px;
+  text-align:center;
+  overflow-wrap:anywhere;
+}
 .filters input,.filters select { width:auto; max-width:100%; }
 .table-wrap { overflow:auto; }
 table { width:100%; border-collapse:collapse; text-align:left; white-space:nowrap; }

@@ -31,12 +31,22 @@ func (m *metrics) ResetKeyQuota(keyID string) error {
 }
 
 func (m *metrics) record(r gateway.Record) error {
-	return m.ledger.Add(meter.Entry{
+	entry := meter.Entry{
 		Time: r.Time, IP: r.IP, KeyID: r.KeyID, KeyName: r.KeyName, Model: r.Model, Channel: r.Channel,
 		Protocol: r.Protocol, DownstreamReasoning: r.DownstreamReasoning, UpstreamReasoning: r.UpstreamReasoning,
 		Status: r.Status, InputTokens: r.Input, CachedInputTokens: r.CachedInputTokens,
 		OutputTokens: r.Output, TotalTokens: r.Total, UsageKnown: r.Known, Duration: r.Duration,
-	})
+		UpstreamStatus: r.UpstreamStatus, RequestID: r.RequestID,
+	}
+	var failure *meter.UpstreamFailure
+	if r.UpstreamFailure != nil {
+		f := r.UpstreamFailure
+		failure = &meter.UpstreamFailure{
+			Stage: f.Stage, Summary: f.Summary, Detail: f.Detail, Body: f.Body, BodyTruncated: f.BodyTruncated,
+			RequestID: f.RequestID, ContentType: f.ContentType, Protocol: f.Protocol, Model: f.Model, Host: f.Host, Stream: f.Stream,
+		}
+	}
+	return m.ledger.AddWithUpstreamError(entry, failure)
 }
 
 func (m *metrics) Usage(keyID string, from, to time.Time) []admin.UsageTotal {
@@ -186,6 +196,6 @@ func (m *metrics) SetRetention(r config.Retention) error {
 	if err := r.Validate(); err != nil {
 		return err
 	}
-	return m.ledger.SetPolicy(meter.Policy{MaxBytes: r.MaxBytes, MaxAge: time.Duration(r.MaxAgeDays) * 24 * time.Hour})
+	return m.ledger.SetPolicy(meter.Policy{MaxBytes: r.MaxBytes, MaxAge: time.Duration(r.MaxAgeDays) * 24 * time.Hour, UpstreamErrorMaxBytes: r.UpstreamErrorLogMaxBytes})
 }
 func (m *metrics) prune() error { return m.ledger.Prune() }
