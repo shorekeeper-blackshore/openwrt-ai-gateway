@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -186,10 +187,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(404, "API endpoint not found")
 		return
 	}
-	snapshot := h.store.Snapshot()
+	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if ip == "" {
+		ip = r.RemoteAddr
+	}
+	peer, _ := netip.ParseAddr(ip)
+	snapshot, globalAllowedIP := h.store.DownstreamSnapshot(peer)
 	token := credential(r, p)
 	if len(token) > 512 || (!strings.HasPrefix(token, "sk-") && !strings.HasPrefix(token, "aigw_")) {
-		fail(401, "Invalid API key")
+		if !globalAllowedIP {
+			fail(http.StatusForbidden, "IP address is not allowed")
+		} else {
+			fail(401, "Invalid API key")
+		}
 		return
 	}
 	digest := config.Digest(token)
@@ -201,7 +211,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if key.ID == "" {
-		fail(401, "Invalid API key")
+		if !globalAllowedIP {
+			fail(http.StatusForbidden, "IP address is not allowed")
+		} else {
+			fail(401, "Invalid API key")
+		}
+		return
+	}
+	allowedIP := globalAllowedIP
+	if key.IPAccess.Mode != "off" {
+		allowedIP = key.IPAccess.Allows(peer)
+	}
+	if !allowedIP {
+		fail(http.StatusForbidden, "IP address is not allowed")
 		return
 	}
 	start := time.Now()
@@ -210,10 +232,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	quotaSlot := false
-	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
-	if ip == "" {
-		ip = r.RemoteAddr
-	}
 	var usage protocol.Usage
 	var downstreamReasoning, upstreamReasoning, channel string
 	known := false
@@ -341,10 +359,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	scope := key.Digest + "\x00" + c.ID + "\x00" + route.ID + "\x00" + route.UpstreamModel
-	var convertedReasoning string
 	b, err = protocol.ConvertRequest(p, upstream, b, protocol.RequestOptions{
-		ObserveReasoning: func(level string) { convertedReasoning = level },
-		Model:            route.UpstreamModel, Stream: &stream,
+		Model: route.UpstreamModel, Stream: &stream,
 		GeminiSignature:   func(id string) string { return h.signatures.Get(scope, id) },
 		ReasoningMappings: snapshot.ReasoningMappings,
 	})
@@ -393,7 +409,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			req.Header.Set("x-goog-api-key", c.APIKey)
 		}
 	}
-	upstreamReasoning = convertedReasoning
 	channel = strings.TrimSpace(c.Name)
 	if channel == "" {
 		channel = c.ID
@@ -421,6 +436,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(code, fmt.Sprintf("Upstream %s returned HTTP %d", c.Protocol, resp.StatusCode))
 		return
 	}
+	responseOptions := protocol.ResponseOptions{
+		Signatures: h.signatures, Scope: scope,
+		ObserveReasoning: func(level string) { upstreamReasoning = level },
+	}
 	if stream {
 		if !strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 			fail(502, "Upstream did not return an event stream")
@@ -434,7 +453,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f, ok := w.(http.Flusher); ok {
 			f.Flush()
 		}
-		usage, err = protocol.ConvertStreamWithSignatures(upstream, p, resp.Body, w, model, h.signatures, scope)
+		usage, err = protocol.ConvertStreamWithOptions(upstream, p, resp.Body, w, model, responseOptions)
 		known = usage.TotalTokens > 0 || usage.InputTokens > 0 || usage.OutputTokens > 0
 		if err != nil {
 			if r.Context().Err() != nil {
@@ -451,7 +470,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(502, "Upstream response exceeds the size limit or was interrupted")
 		return
 	}
-	converted, u, err := protocol.ConvertResponseWithSignatures(upstream, p, raw, model, h.signatures, scope)
+	converted, u, err := protocol.ConvertResponseWithOptions(upstream, p, raw, model, responseOptions)
 	if err != nil {
 		fail(502, "Invalid or unsupported upstream response")
 		return

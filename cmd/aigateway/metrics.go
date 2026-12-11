@@ -22,6 +22,14 @@ type metrics struct {
 
 func newMetrics(ledger *meter.Ledger, config *config.Store) *metrics { return &metrics{ledger, config} }
 
+func (m *metrics) KeyQuotaTotals(keyIDs []string) map[string]int64 {
+	return m.ledger.KeyQuotaTotals(keyIDs)
+}
+
+func (m *metrics) ResetKeyQuota(keyID string) error {
+	return m.ledger.ResetKeyQuota(keyID)
+}
+
 func (m *metrics) record(r gateway.Record) error {
 	return m.ledger.Add(meter.Entry{
 		Time: r.Time, IP: r.IP, KeyID: r.KeyID, KeyName: r.KeyName, Model: r.Model, Channel: r.Channel,

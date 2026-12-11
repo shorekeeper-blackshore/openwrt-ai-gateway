@@ -57,11 +57,11 @@ func readFrame(reader *bufio.Reader) (sseFrame, error) {
 // ConvertStream relays or translates provider SSE and reports cumulative usage.
 // A cross-protocol error is returned for the caller to render in its chosen envelope.
 func ConvertStream(from, to Protocol, src io.Reader, dst io.Writer, model string) (Usage, error) {
-	return ConvertStreamWithSignatures(from, to, src, dst, model, nil, "")
+	return ConvertStreamWithOptions(from, to, src, dst, model, ResponseOptions{})
 }
 
-// ConvertStreamWithSignatures remembers Gemini signatures against visible call IDs.
-func ConvertStreamWithSignatures(from, to Protocol, src io.Reader, dst io.Writer, model string, signatures *SignatureCache, scope string) (Usage, error) {
+// ConvertStreamWithOptions observes provider SSE frames and remembers Gemini tool signatures.
+func ConvertStreamWithOptions(from, to Protocol, src io.Reader, dst io.Writer, model string, opts ResponseOptions) (Usage, error) {
 	if !valid(from) || !valid(to) {
 		return Usage{}, invalid("unknown stream protocol")
 	}
@@ -107,6 +107,7 @@ func ConvertStreamWithSignatures(from, to Protocol, src io.Reader, dst io.Writer
 			streamErr = err
 			continue
 		}
+		opts.observeReasoning(from, data)
 		if native {
 			continue
 		}
@@ -126,7 +127,7 @@ func ConvertStreamWithSignatures(from, to Protocol, src io.Reader, dst io.Writer
 	if from == Gemini && to != Gemini {
 		for _, block := range state.order {
 			if block.kind == "call" {
-				signatures.Put(scope, block.id, text(block.native["thoughtSignature"]))
+				opts.Signatures.Put(opts.Scope, block.id, text(block.native["thoughtSignature"]))
 			}
 		}
 	}

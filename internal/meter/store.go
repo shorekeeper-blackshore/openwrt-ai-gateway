@@ -33,22 +33,23 @@ var (
 // Entry is the completed request information retained by the ledger. UsageKnown
 // distinguishes a known zero-token response from an unavailable usage report.
 type Entry struct {
-	KeyName             string        `json:"key_name,omitempty"`
-	Protocol            string        `json:"protocol,omitempty"`
-	DownstreamReasoning string        `json:"downstream_reasoning,omitempty"`
-	UpstreamReasoning   string        `json:"upstream_reasoning,omitempty"`
-	Time                time.Time     `json:"time"`
-	IP                  string        `json:"ip,omitempty"`
-	KeyID               string        `json:"key_id,omitempty"`
-	Model               string        `json:"model,omitempty"`
-	Channel             string        `json:"channel,omitempty"`
-	CachedInputTokens   *int64        `json:"cached_input_tokens,omitempty"`
-	Status              int           `json:"status,omitempty"`
-	InputTokens         int64         `json:"input_tokens"`
-	OutputTokens        int64         `json:"output_tokens"`
-	TotalTokens         int64         `json:"total_tokens"`
-	UsageKnown          bool          `json:"usage_known"`
-	Duration            time.Duration `json:"duration,omitempty"`
+	KeyName             string `json:"key_name,omitempty"`
+	Protocol            string `json:"protocol,omitempty"`
+	DownstreamReasoning string `json:"downstream_reasoning,omitempty"`
+	// Keep old request-side values from being misread as response metadata.
+	UpstreamReasoning string        `json:"upstream_reported_reasoning,omitempty"`
+	Time              time.Time     `json:"time"`
+	IP                string        `json:"ip,omitempty"`
+	KeyID             string        `json:"key_id,omitempty"`
+	Model             string        `json:"model,omitempty"`
+	Channel           string        `json:"channel,omitempty"`
+	CachedInputTokens *int64        `json:"cached_input_tokens,omitempty"`
+	Status            int           `json:"status,omitempty"`
+	InputTokens       int64         `json:"input_tokens"`
+	OutputTokens      int64         `json:"output_tokens"`
+	TotalTokens       int64         `json:"total_tokens"`
+	UsageKnown        bool          `json:"usage_known"`
+	Duration          time.Duration `json:"duration,omitempty"`
 }
 
 // Aggregate reports totals for a key and local calendar date.
@@ -460,9 +461,9 @@ func (l *Ledger) Add(e Entry) error {
 	})
 }
 
-// LifetimeTokens returns the known-token total for a key. A legacy ledger starts
-// with the daily aggregates still present at migration. Later retention does not
-// reduce this total. Keys without recorded tokens return zero.
+// LifetimeTokens returns the known-token quota count for a key since its last
+// reset. A legacy ledger starts with the daily aggregates present at migration.
+// Keys without recorded tokens return zero.
 func (l *Ledger) LifetimeTokens(keyID string) (total int64, err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -475,6 +476,42 @@ func (l *Ledger) LifetimeTokens(keyID string) (total int64, err error) {
 		return readErr
 	})
 	return total, err
+}
+
+// KeyQuotaTotals reads the current quota counters in a single transaction.
+// Missing entries in the result indicate that no reliable count was available.
+func (l *Ledger) KeyQuotaTotals(keyIDs []string) map[string]int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.db == nil {
+		return nil
+	}
+	totals := make(map[string]int64, len(keyIDs))
+	if err := l.db.View(func(tx *bolt.Tx) error {
+		bucket := tx.Bucket(ledgerLifetime)
+		for _, id := range keyIDs {
+			if total, err := readLifetimeTokens(bucket, aggregateKey("", id)); err == nil {
+				totals[id] = total
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil
+	}
+	return totals
+}
+
+// ResetKeyQuota clears a single key's quota counter. Requests recorded after
+// this transaction count toward the new quota period.
+func (l *Ledger) ResetKeyQuota(keyID string) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.db == nil {
+		return errors.New("meter: ledger closed")
+	}
+	return l.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(ledgerLifetime).Delete(aggregateKey("", keyID))
+	})
 }
 
 // QueryUsage returns aggregates whose local date lies inclusively within from/to.

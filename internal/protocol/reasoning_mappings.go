@@ -21,7 +21,7 @@ func ReasoningLevelOptions() []ReasoningLevels {
 		{OpenAIChat, openAIReasoningLevels(), openAIReasoningLevels()},
 		{OpenAIResponses, openAIReasoningLevels(), openAIReasoningLevels()},
 		{AnthropicMessages, []string{"disabled", "low", "medium", "high", "xhigh", "max"}, []string{"disabled", "low", "medium", "high", "xhigh", "max"}},
-		{Gemini, []string{"disabled", "minimal", "low", "medium", "high", "xhigh", "max"}, []string{"disabled", "minimal", "low", "medium", "high"}},
+		{Gemini, []string{"disabled", "minimal", "low", "medium", "high", "xhigh", "max"}, []string{"disabled", "minimal", "low", "medium", "high", "xhigh"}},
 	}
 }
 
@@ -70,10 +70,12 @@ func (m ReasoningMappings) Clone() ReasoningMappings {
 
 func defaultReasoningLevel(to Protocol, level string) string {
 	switch level {
-	case "xhigh", "max":
-		return "high"
+	case "max":
+		if to == Gemini {
+			return "xhigh"
+		}
 	case "minimal":
-		if to == AnthropicMessages || to == Gemini {
+		if to == AnthropicMessages {
 			return "low"
 		}
 	}

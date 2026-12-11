@@ -14,6 +14,7 @@ const pages = {
   keys: ['下游密钥', '管理客户端访问权限与模型白名单'],
   usage: ['用量统计', '按下游密钥和模型查看请求、Token 和缓存用量'],
   logs: ['请求日志', '查询请求记录'],
+  'ip-access': ['IP 黑白名单', '管理全局下游 API 的来源 IP 访问限制'],
   settings: ['设置', '管理日志保留和数据清理']
 };
 const protocols = { chat:'OpenAI Chat', responses:'OpenAI Responses', anthropic:'Anthropic', gemini:'Gemini' };
@@ -36,8 +37,8 @@ const { token:tokenNum, integer:tokenInteger, grouped:groupedInteger, percent:ca
   parseJSON:parseTokenResponse, usageTable, logFilters, logPage, hideBubble, bubbleVisible } = window.UsageDisplay;
 const path = (collection,id) => `/${collection}/${encodeURIComponent(id)}`;
 const defaultPublicModelID = (channelID,upstreamModelID) => `${channelID}-${upstreamModelID}`.replace(/[^a-zA-Z0-9_.:-]+/g,'-').slice(0,128);
-async function api(endpoint, method='GET', body) {
-  const options = { method, credentials:'same-origin', cache:'no-store', headers:{ Accept:'application/json' } };
+async function api(endpoint, method='GET', body, signal) {
+  const options = { method, signal, credentials:'same-origin', cache:'no-store', headers:{ Accept:'application/json' } };
   if (method !== 'GET') {
     options.headers['Content-Type'] = 'application/json';
     if (typeof body?.token_limit === 'bigint') {
@@ -154,15 +155,21 @@ function field(name,label,value='',opts={}) {
   return wrap;
 }
 let saveEditor = null;
-function editor(title, fields, save) {
+function editor(title, fields, save, {actionsAtTop=false}={}) {
   $('editor-title').textContent = title;
-  $('editor-fields').replaceChildren(...fields);
+  const fieldList = $('editor-fields');
+  const actionBar = $('editor-actions');
+  fieldList.replaceChildren(...fields);
+  if (actionsAtTop) fieldList.before(actionBar);
+  else $('editor-form').append(actionBar);
+  actionBar.classList.toggle('editor-actions-top',actionsAtTop);
   $('editor-error').textContent = '';
   saveEditor = save;
   $('editor').showModal();
 }
 function value(name) { const input = $('editor-form').elements.namedItem(name); return input.type === 'checkbox' ? input.checked : input.value; }
-function listValue(name) { return [...new Set(value(name).split(/[\n,，]/).map(v => v.trim()).filter(Boolean))]; }
+function splitEntries(text) { return [...new Set(text.split(/[\n,，]/).map(v => v.trim()).filter(Boolean))]; }
+function listValue(name) { return splitEntries(value(name)); }
 async function remove(collection,id,label) {
   const prompt = collection === 'keys'
     ? `确定停用「${label}」？该密钥将无法继续使用，但已有请求日志和用量记录会保留。`
@@ -325,7 +332,7 @@ function routeEditor(row) {
   editor(row ? '编辑模型路由' : '新增模型路由',[
     field('id','公开模型 ID',r.id,{required:true,readOnly:!!row,help:row ? '' : '默认按“上游渠道-上游模型”生成，可自行修改。'}),
     field('channel_id','上游渠道',r.channel_id,{options:[['','请选择'],...state.config.channels.map(c=>[c.id,c.name || c.id])],required:true}),
-    field('upstream_model','上游模型',r.upstream_model,{required:true}),
+    field('upstream_model','上游模型',r.upstream_model,{required:true,help:row ? '' : '选择渠道后自动扫描，可输入模型 ID 或名称查找，也可手动填写。'}),
     field('capabilities','能力列表',(r.capabilities || []).join('\n'),{textarea:true,help:'每行一个能力，可留空'}),
     field('enabled','启用',r.enabled ?? true,{type:'checkbox'})
   ],async () => api(path('models',value('id').trim()),'PUT',{channel_id:value('channel_id'),upstream_model:value('upstream_model'),capabilities:listValue('capabilities'),enabled:value('enabled')}));
@@ -343,7 +350,50 @@ function routeEditor(row) {
     };
     channel.addEventListener('change',refreshDefault);
     upstream.addEventListener('input',refreshDefault);
+    upstreamModelSuggestions(channel,upstream);
   }
+}
+function upstreamModelSuggestions(channel, input) {
+  const dialog = $('editor');
+  const suggestions = el('datalist');
+  suggestions.id = 'upstream-model-suggestions';
+  const status = el('small');
+  status.id = 'upstream-model-scan-status';
+  status.setAttribute('role','status');
+  input.setAttribute('list',suggestions.id);
+  input.setAttribute('aria-describedby',status.id);
+  input.autocomplete = 'off';
+  input.parentElement.append(suggestions,status);
+  let pending;
+  dialog.addEventListener('close',()=>pending?.abort(),{once:true});
+  channel.addEventListener('change',async () => {
+    pending?.abort();
+    suggestions.replaceChildren();
+    const id = channel.value;
+    if (!id) {
+      status.textContent = '';
+      return;
+    }
+    status.textContent = '正在扫描此渠道的模型…';
+    const { signal } = pending = new AbortController();
+    const active = () => !signal.aborted && dialog.open && input.isConnected && channel.value === id;
+    try {
+      const result = await api(path('channels',id)+'/scan','GET',undefined,signal);
+      if (!active()) return;
+      const models = result.models || [];
+      const options = document.createDocumentFragment();
+      for (const {id:modelID,name} of models) {
+        const option = el('option');
+        option.value = modelID;
+        if (name && name !== modelID) option.label = name;
+        options.append(option);
+      }
+      suggestions.append(options);
+      status.textContent = models.length ? `已发现 ${num(models.length)} 个模型。` : '此渠道未返回模型，可以手动填写。';
+    } catch (error) {
+      if (active()) status.textContent = `扫描失败：${error.message}。仍可手动填写。`;
+    }
+  });
 }
 function localDateTime(dateString) {
   if (!dateString) return '';
@@ -352,10 +402,27 @@ function localDateTime(dateString) {
   const pad = value => String(value).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
+function parseKeyTokenLimit(input) {
+  const text = input.trim();
+  if (!text) return 0n;
+  const match = /^(\d+)(?:\.(\d+))?\s*([MBT])?$/i.exec(text);
+  if (!match || (match[2] && !match[3])) {
+    throw new Error('请输入非负整数或带 M、B、T 的额度，例如 1.5B。');
+  }
+  const [, whole, fraction = '', unit = ''] = match;
+  const places = { '':0, M:6, B:9, T:12 }[unit.toUpperCase()];
+  const decimal = fraction.replace(/0+$/, '');
+  if (decimal.length > places) throw new Error('额度换算后必须是整数 Token。');
+  const limit = BigInt(whole + decimal.padEnd(places, '0'));
+  if (limit > 9_223_372_036_854_775_807n) throw new Error('累计 Token 上限不能超过 9223372036854775807。');
+  return limit;
+}
+
 function keyEditor(row) {
   const r = row || {};
   const choices = el('div',null,'field');
-  choices.append(el('label','允许访问的模型'));
+  const modelHeading = el('label','允许访问的模型');
+  choices.append(modelHeading);
   const search = el('input'); search.type = 'search'; search.placeholder = '搜索公开模型、上游渠道或上游模型…'; search.setAttribute('aria-label','搜索允许访问的模型');
   const clearModels = button('清空模型授权',()=>{
     allModels.checked = false;
@@ -364,50 +431,69 @@ function keyEditor(row) {
   });
   const modelFilters = el('div',null,'filters');
   modelFilters.append(search,clearModels);
-  choices.append(modelFilters);
   const allModelsWrap = el('label',null,'model-choice');
   const allModels = el('input'); allModels.type = 'checkbox'; allModels.name = 'all-models'; allModels.checked = Boolean(r.all_models);
   allModelsWrap.append(allModels,el('span','允许访问所有模型'));
   choices.append(allModelsWrap);
+  const modelDetails = el('div');
+  const modelList = el('div',null,'key-model-list');
+  modelList.tabIndex = 0;
+  modelList.setAttribute('role','group');
+  modelList.setAttribute('aria-label','可选模型列表');
+  modelDetails.append(modelFilters,modelList,el('small','未选择任何模型时，此密钥不能访问模型。'));
+  choices.append(modelDetails);
   const modelChoices = [];
+  const selectedModels = new Set(r.models || []);
   const models = new Map(state.config.models.map(m=>[m.id,m]));
-  (r.models || []).forEach(id=>{if(!models.has(id))models.set(id,{id,channel_id:''});});
+  selectedModels.forEach(id=>{if(!models.has(id))models.set(id,{id,channel_id:''});});
   const channelName = id => state.config.channels.find(channel=>channel.id===id)?.name || id || '未知渠道';
-  models.forEach((model,id) => {
+  const ordered = [...models].sort(([a],[b])=>Number(selectedModels.has(b))-Number(selectedModels.has(a)));
+  for (const [id,model] of ordered) {
     const label = el('label',null,'model-choice');
-    const check = el('input'); check.type = 'checkbox'; check.name = 'allowed-model'; check.value = id; check.checked = (r.models || []).includes(id);
+    const check = el('input'); check.type = 'checkbox'; check.name = 'allowed-model'; check.value = id; check.checked = selectedModels.has(id);
     const info = el('span',null,'model-choice-info');
-    info.append(el('strong',id),el('small',`上游渠道：${channelName(model.channel_id)}`));
-    label.append(check,info); choices.append(label);
+    const channel = `上游渠道：${channelName(model.channel_id)}`;
+    info.append(el('strong',id),el('small',channel));
+    label.title = `${id} · ${channel}`;
+    label.append(check,info); modelList.append(label);
     modelChoices.push({label,check,haystack:`${id} ${model.upstream_model || ''} ${channelName(model.channel_id)}`.toLocaleLowerCase()});
-  });
-  const filterModels = () => modelChoices.forEach(item=>{ item.label.hidden = !item.haystack.includes(search.value.trim().toLocaleLowerCase()); });
-  const syncAllModels = () => modelChoices.forEach(item=>{ item.check.disabled = allModels.checked; });
+  }
+  const filterModels = () => {
+    const query = search.value.trim().toLocaleLowerCase();
+    modelChoices.forEach(item=>{ item.label.hidden = !item.haystack.includes(query); });
+    modelList.scrollTop = 0;
+  };
+  const syncAllModels = () => { modelDetails.hidden = modelHeading.hidden = allModels.checked; };
   search.addEventListener('input',filterModels);
+  search.addEventListener('keydown',event=>{if (event.key === 'Enter' && !event.isComposing) event.preventDefault();});
   allModels.addEventListener('change',syncAllModels);
   syncAllModels();
-  choices.append(el('small','勾选“允许访问所有模型”后，此密钥可访问当前及之后添加的所有模型；未勾选时仅允许所选模型，空白列表不开放模型。'));
-  const tokenLimit = field('token_limit','累计 Token 上限',r.token_limit || '',{help:'留空或填 0 表示不限。按上游返回的用量记账。'});
-  tokenLimit.querySelector('input').inputMode = 'numeric';
+  const ipAccess = ipAccessEditor(r.ip_access || {mode:'off',blacklist:[],whitelist:[]});
+  const tokenLimit = field('token_limit','累计 Token 上限',r.token_limit || '',{
+    help:'支持整数或 M（百万）、B（十亿）、T（万亿）后缀，例如 1.5B。留空或填 0 表示不限。'
+  });
   editor(row ? '编辑下游密钥' : '新增下游密钥',[
     field('name','名称',r.name,{required:true}),
+    field('enabled','启用',r.enabled ?? true,{type:'checkbox'}),
     field('expires_at','到期时间',localDateTime(r.expires_at),{type:'datetime-local',help:'按浏览器本地时间设置，留空表示长期有效。'}),
     tokenLimit,
-    choices,field('enabled','启用',r.enabled ?? true,{type:'checkbox'})
+    choices,
+    ipAccess.node
   ],async () => {
-    const models = Array.from($('editor-fields').querySelectorAll('input[name="allowed-model"]:checked'),c=>c.value);
+    const policy = ipAccess.payload();
+    if (policy.mode === 'whitelist' && !policy.whitelist.some(rule=>rule.enabled) &&
+        (r.ip_access?.mode !== 'whitelist' || r.ip_access.whitelist.some(rule=>rule.enabled)) &&
+        !confirm('此密钥的白名单没有启用条目，将拒绝该密钥的所有请求。确定继续？')) return {cancelled:true};
+    const models = modelChoices.filter(({check})=>check.checked).map(({check})=>check.value);
     const expires = value('expires_at');
-    const limitInput = value('token_limit').trim() || '0';
-    if (!/^\d+$/.test(limitInput)) throw new Error('累计 Token 上限须为非负整数。');
-    const limit = BigInt(limitInput);
-    if (limit > 9_223_372_036_854_775_807n) throw new Error('累计 Token 上限不能超过 9223372036854775807。');
+    const limit = parseKeyTokenLimit(value('token_limit'));
     const result = await api(row ? path('keys',r.id) : '/keys',row ? 'PUT' : 'POST',{
       name:value('name'),models,all_models:$('editor-form').elements.namedItem('all-models').checked,enabled:value('enabled'),
       expires_at:expires ? new Date(expires).toISOString() : null,
-      token_limit:limit
+      token_limit:limit,ip_access:policy
     });
     return result.key ? {secret:result.key} : result;
-  });
+  },{actionsAtTop:true});
 }
 function showSecret(secret) {
   const input = el('input'); input.value = secret; input.readOnly = true;
@@ -437,7 +523,39 @@ function listPage(page) {
   }
   if (page === 'routes') return routesPage(c);
   const box = panel('密钥列表',button('新增密钥',()=>keyEditor(),'primary'));
-  box.append(table(['ID','名称','模型白名单','到期时间','累计 Token 上限','状态','操作'],c.keys.map(r=>[r.id,r.name,modelWhitelistSummary(r),r.expires_at ? new Date(r.expires_at).toLocaleString('zh-CN') : '不限',r.token_limit ? tokenNum(r.token_limit) : '不限',r.expires_at && Date.parse(r.expires_at)<=Date.now() && r.enabled ? el('span','已到期','pill') : enabled(r.enabled),actions(button('编辑',()=>keyEditor(r)),button('轮换',async()=>{if (!confirm('确定轮换密钥？原密钥将失效。')) return; const result=await api(path('keys',r.id)+'/rotate','POST'); await navigate('keys'); if(result.key) showSecret(result.key);}),button('停用',()=>remove('keys',r.id,r.name),'danger'))]))); return box;
+  box.append(table(['ID','名称','模型白名单','到期时间','已消耗 / 限额','状态','操作'],c.keys.map(r => {
+    const quota = el('span');
+    const limit = r.token_limit ? tokenNum(r.token_limit) : null;
+    const showQuota = consumed => {
+      if (limit == null) quota.textContent = '不限';
+      else quota.replaceChildren(consumed == null ? '未知' : tokenNum(consumed), ' / ', limit);
+    };
+    showQuota(r.tokens_consumed);
+    const reset = button('重置额度', async () => {
+      if (!confirm(`确定将密钥“${r.name}”已计入额度的 Token 清零？历史用量和请求日志会保留。`)) return;
+      reset.disabled = true;
+      try {
+        await api(path('keys',r.id)+'/reset-quota','POST');
+        if (quota.isConnected) {
+          showQuota(0);
+          notice(`密钥“${r.name}”的额度计数已重置。`);
+        }
+      } finally {
+        reset.disabled = false;
+      }
+    });
+    const rotate = button('轮换',async () => {
+      if (!confirm('确定轮换密钥？原密钥将失效。')) return;
+      const result = await api(path('keys',r.id)+'/rotate','POST');
+      await navigate('keys');
+      if (result.key) showSecret(result.key);
+    });
+    const expired = r.expires_at && Date.parse(r.expires_at) <= Date.now();
+    return [r.id,r.name,modelWhitelistSummary(r),r.expires_at ? new Date(r.expires_at).toLocaleString('zh-CN') : '不限',
+      quota,expired && r.enabled ? el('span','已到期','pill') : enabled(r.enabled),
+      actions(button('编辑',()=>keyEditor(r)),reset,rotate,button('停用',()=>remove('keys',r.id,r.name),'danger'))];
+  })));
+  return box;
 }
 function routesPage({channels,models}) {
   const view = state.routes;
@@ -779,6 +897,233 @@ function clearLogs(){
     await api('/logs'+query,'DELETE'); state.cursors=[''];
   });
 }
+// Key edits are staged locally; preview the canonical address and range until the server saves them.
+function previewIPEntry(raw) {
+  const parts = raw.split('/');
+  const [address,bitsText] = parts;
+  const cidr = parts.length === 2;
+  if (parts.length > 2 || (cidr && !/^\d+$/.test(bitsText))) return null;
+  let value, width;
+  try {
+    if (/^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(address)) {
+      const octets = address.split('.').map(Number);
+      if (octets.some(n=>n > 255)) return null;
+      value = octets.reduce((sum,n)=>(sum << 8n) | BigInt(n),0n);
+      width = 32;
+    } else if (address.includes(':') && /^[0-9a-f:.]+$/i.test(address)) {
+      const host = new URL(`http://[${address}]/`).hostname.slice(1,-1);
+      const [left,right] = host.split('::');
+      const start = left ? left.split(':') : [];
+      const end = right ? right.split(':') : [];
+      const words = right === undefined ? start : [...start,...Array(8-start.length-end.length).fill('0'),...end];
+      value = BigInt('0x'+words.map(word=>word.padStart(4,'0')).join(''));
+      width = 128;
+    } else return null;
+  } catch { return null; }
+  let bits = cidr ? Number(bitsText) : width;
+  if (bits > width) return null;
+  if (width === 128 && value >> 32n === 0xffffn && bits >= 96) {
+    width = 32;
+    bits -= 96;
+    value &= 0xffffffffn;
+  }
+  const format = n => {
+    if (width === 32) return [24n,16n,8n,0n].map(shift=>String((n >> shift) & 255n)).join('.');
+    const words = n.toString(16).padStart(32,'0').match(/.{4}/g);
+    return new URL(`http://[${words.join(':')}]/`).hostname.slice(1,-1);
+  };
+  const shift = BigInt(width-bits);
+  const network = (value >> shift) << shift;
+  const host = format(network);
+  const identity = `${host}/${bits}`;
+  const first = width === 32 && bits <= 30 ? network+1n : network;
+  const last = network + (1n << shift) - 1n;
+  return {entry:cidr ? identity : host,identity,range:cidr ? `${format(first)} - ${format(last)}` : host};
+}
+let ipAccessPending;
+async function ipAccessPage() {
+  const endpoint = '/ip-access';
+  const generation = state.generation;
+  await ipAccessPending;
+  const policy = await api(endpoint);
+  return ipAccessEditor(policy,{persist:payload=>{
+    const pending = api(endpoint,'PUT',payload);
+    ipAccessPending = pending.catch(()=>{});
+    const tracked = ipAccessPending;
+    return pending.finally(()=>{if (ipAccessPending === tracked) ipAccessPending = undefined;});
+  },generation}).node;
+}
+function ipAccessEditor(initialPolicy,{persist,generation}={}) {
+  let policy = initialPolicy;
+  const isKey = !persist;
+  const modes = [ ['off','关闭'], ['blacklist','黑名单'], ['whitelist','白名单'] ];
+  const lists = ['blacklist','whitelist'];
+  const labels = Object.fromEntries(modes);
+  let page = 1;
+  const pageSize = 20;
+  let busy = false;
+  let editing = null;
+  const box = panel(isKey ? '密钥 IP 黑白名单' : '全局 IP 黑白名单');
+  const modeField = field('ip_mode','工作模式',policy.mode,{options:modes,
+    help:isKey ? '开启后以此密钥的规则为准；关闭时沿用全局规则。修改随密钥一起保存。' : ''});
+  const mode = modeField.querySelector('select');
+  const whitelistWarning = el('p',isKey ? '白名单没有启用条目：此密钥的请求都会被拒绝。' : '当前白名单没有启用条目：所有未启用独立 IP 规则的密钥都会被拒绝。','error ip-rule-note');
+  whitelistWarning.setAttribute('role','status');
+  const activeList = el('div');
+  const search = el('input',null,'route-search');
+  search.type = 'search'; search.placeholder = '搜索 IP 地址或 CIDR…';
+  search.setAttribute('aria-label','搜索 IP 地址或 CIDR');
+  if (isKey) search.addEventListener('keydown',event=>{if (event.key === 'Enter' && !event.isComposing) event.preventDefault();});
+  search.addEventListener('input',()=>{page=1;render();});
+  const add = button('新增条目',()=>openEditor(),'primary');
+  const summary = el('span',null,'muted');
+  summary.setAttribute('role','status');
+  const controls = actions(add,summary);
+  controls.classList.add('ip-rule-controls');
+  const form = el(isKey ? 'div' : 'form',null,'ip-rule-editor');
+  const inputField = field('ip_entry','IP 地址 / CIDR','',{required:!isKey,placeholder:'192.168.0.2 或 192.168.0.0/24'});
+  const input = inputField.querySelector('input');
+  input.spellcheck = false;
+  const submit = button('保存条目',()=>applyEntry(),'primary');
+  const cancel = button('取消',closeEditor);
+  const entryError = el('p',null,'error'); entryError.setAttribute('role','alert');
+  form.append(inputField,entryError,actions(cancel,submit));
+  const results = el('div');
+  const pager = el('div',null,'pagination');
+  const pageLabel = el('span',null,'muted');
+  const prev = button('上一页',()=>{page--;render();});
+  const next = button('下一页',()=>{page++;render();});
+  pager.append(pageLabel,prev,next);
+  activeList.append(whitelistWarning,controls,form,search,results,pager,
+    el('p','IPv4 CIDR（/0 至 /30）的显示范围从网络地址的下一地址开始，包含最后一个地址；实际匹配按完整 CIDR。','muted ip-rule-note'));
+  if (!isKey) activeList.append(el('p','只限制下游 API，不影响管理后台。按直连 IP 判断；通过反向代理访问时匹配的是代理 IP。','muted ip-rule-note'));
+  box.append(modeField,activeList);
+
+  function openEditor(rule = null) {
+    editing = {entry:rule?.entry ?? null};
+    input.value = rule?.entry ?? '';
+    entryError.textContent = '';
+    render();
+    input.focus();
+  }
+  function closeEditor() {
+    editing = null;
+    render();
+  }
+  function payload(draft = policy) {
+    const output = {mode:draft.mode};
+    for (const id of lists) output[id] = draft[id].map(({entry,enabled})=>({entry,enabled}));
+    return output;
+  }
+  async function save(draft) {
+    if (busy) return false;
+    if (isKey) {
+      policy = draft;
+      render();
+      return true;
+    }
+    if (draft.mode === 'whitelist' && !draft.whitelist.some(row=>row.enabled) &&
+        (policy.mode !== 'whitelist' || policy.whitelist.some(row=>row.enabled)) &&
+        !confirm('全局白名单没有启用条目，将拒绝所有未启用独立 IP 规则的密钥。确定继续？')) {
+      render();
+      return false;
+    }
+    busy = true;
+    render();
+    try {
+      policy = await persist(payload(draft));
+      if (generation === state.generation) notice('全局 IP 规则已保存');
+      return true;
+    } catch (error) {
+      if (generation === state.generation) notice(error.message,true);
+      return false;
+    } finally {
+      busy = false;
+      if (generation === state.generation) render();
+    }
+  }
+  mode.addEventListener('change',async()=>{
+    const newMode = mode.value;
+    if (newMode !== policy.mode && await save({...policy,mode:newMode})) {
+      page = 1;
+      search.value = '';
+      closeEditor();
+    }
+  });
+  if (isKey) input.addEventListener('keydown',event=>{
+    if (event.key === 'Enter' && !event.isComposing) {event.preventDefault();applyEntry();}
+  });
+  else form.addEventListener('submit',event=>{event.preventDefault();applyEntry();});
+  async function applyEntry() {
+    const list = policy.mode;
+    if (!editing || busy || list === 'off') return;
+    const entry = input.value.trim();
+    const target = editing.entry;
+    let preview = {entry};
+    if (isKey) {
+      preview = previewIPEntry(entry);
+      if (!preview) {entryError.textContent = '请输入有效的 IPv4、IPv6 或 CIDR。';return;}
+      const existing = policy[list].find(row=>row.entry !== target && previewIPEntry(row.entry)?.identity === preview.identity);
+      if (existing) {entryError.textContent = '当前名单已包含这条规则。';return;}
+    } else if (!entry) {entryError.textContent = '请输入 IP 地址或 CIDR。';return;}
+    const rows = target === null ? [...policy[list],{...preview,enabled:true}] :
+      policy[list].map(row=>row.entry === target ? {...row,...preview} : row);
+    if (await save({...policy,[list]:rows})) closeEditor();
+  }
+  function toggleEntries(list,entries,checked) {
+    const selected = new Set(entries);
+    return save({...policy,[list]:policy[list].map(row=>selected.has(row.entry) ? {...row,enabled:checked} : row)});
+  }
+  function render() {
+    mode.value = policy.mode;
+    whitelistWarning.hidden = policy.mode !== 'whitelist' || policy.whitelist.some(row=>row.enabled);
+    mode.disabled = add.disabled = input.disabled = submit.disabled = cancel.disabled = busy;
+    form.hidden = !editing;
+    const list = policy.mode;
+    activeList.hidden = list === 'off';
+    if (activeList.hidden) return;
+    const query = search.value.trim().toLowerCase();
+    const rows = policy[list];
+    const matches = rows.filter(row=>row.entry.toLowerCase().includes(query));
+    const pages = Math.max(1,Math.ceil(matches.length / pageSize));
+    page = Math.max(1,Math.min(page,pages));
+    const first = (page - 1) * pageSize;
+    const checked = matches.filter(row=>row.enabled).length;
+    const all = el('input'); all.type = 'checkbox';
+    all.checked = matches.length > 0 && checked === matches.length;
+    all.indeterminate = checked > 0 && checked < matches.length;
+    all.disabled = busy || !matches.length;
+    all.title = query ? '启用或停用所有搜索结果（含其他页）' : '启用或停用当前名单全部条目';
+    all.setAttribute('aria-label',all.title);
+    all.addEventListener('change',()=>toggleEntries(list,matches.map(row=>row.entry),all.checked));
+    const allLabel = el('label',null,'ip-rule-check'); allLabel.append(all,el('span','启用'));
+    results.replaceChildren(table([allLabel,'IP 地址 / CIDR','IP 地址范围','操作'],matches.slice(first,first + pageSize).map(row=>{
+      const check = el('input'); check.type = 'checkbox'; check.checked = row.enabled; check.disabled = busy;
+      check.setAttribute('aria-label',`启用 ${row.entry}`);
+      check.addEventListener('change',()=>toggleEntries(list,[row.entry],check.checked));
+      const edit = button('编辑',()=>openEditor(row));
+      const remove = button('删除',async()=>{
+        if (!confirm(`从${labels[list]}删除「${row.entry}」？`)) return;
+        if (await save({...policy,[list]:rows.filter(item=>item.entry !== row.entry)}) && editing?.entry === row.entry) closeEditor();
+      },'danger');
+      edit.disabled = remove.disabled = busy;
+      return [check,row.entry,row.range,actions(edit,remove)];
+    })));
+    summary.textContent = `已启用 ${num(rows.filter(row=>row.enabled).length)} / ${num(rows.length)} 条`;
+    pager.hidden = !matches.length;
+    pageLabel.textContent = `${num(matches.length)} 条 · 第 ${page} / ${pages} 页`;
+    prev.disabled = page <= 1;
+    next.disabled = page >= pages;
+  }
+  render();
+  return {node:box,payload:()=>{
+    if (editing) {
+      input.focus();
+      throw new Error('请先保存或取消正在编辑的 IP 条目。');
+    }
+    return payload();
+  }};
+}
 function settingsPage(){
   const box=panel('自动清理'); const f=el('form'); const r=state.config.retention || {};
   const managedHint = '此项由 LuCI 或服务启动参数管理。';
@@ -874,6 +1219,11 @@ async function navigate(page,{refreshLogFilters=false}={}){
   $('nav').querySelectorAll('button').forEach(b=>{b.classList.toggle('active',b.dataset.page===page);});
   $('content').replaceChildren(el('p','加载中…','muted'));
   try {
+    if (page === 'ip-access') {
+      const node = await ipAccessPage();
+      if (generation === state.generation) $('content').replaceChildren(node);
+      return;
+    }
     const config=await api('/config'); if(generation!==state.generation)return;
     state.config={...config,channels:config.channels || [],models:config.models || [],keys:config.keys || []};
     if (page === 'reasoning') {
@@ -921,7 +1271,7 @@ $('nav').addEventListener('click', e => {
 $('refresh').addEventListener('click',() => navigate(state.page,{refreshLogFilters:true}));
 $('close-editor').addEventListener('click',()=>$('editor').close()); $('cancel-editor').addEventListener('click',()=>$('editor').close());
 $('editor').addEventListener('close',()=>{$('editor-fields').replaceChildren();$('editor-form').querySelector('button[type=submit]').hidden=false;saveEditor=null;});
-$('editor-form').addEventListener('submit',async e=>{e.preventDefault();if(!saveEditor)return;const b=e.currentTarget.querySelector('button[type=submit]');b.disabled=true;try{const result=await saveEditor();$('editor').close();await navigate(state.page);notice('操作成功');if(result?.secret)showSecret(result.secret);}catch(e){$('editor-error').textContent=e.message;}finally{b.disabled=false;}});
+$('editor-form').addEventListener('submit',async e=>{e.preventDefault();if(!saveEditor)return;const b=e.currentTarget.querySelector('button[type=submit]');b.disabled=true;try{const result=await saveEditor();if(result?.cancelled)return;$('editor').close();await navigate(state.page);notice('操作成功');if(result?.secret)showSecret(result.secret);}catch(e){$('editor-error').textContent=e.message;}finally{b.disabled=false;}});
 (async()=>{
   const hash=new URLSearchParams(location.hash.slice(1));
   const ticket=hash.get('luci_ticket');

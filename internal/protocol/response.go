@@ -16,12 +16,11 @@ type completion struct {
 // ConvertResponse translates a successful provider response. model overrides the
 // visible model on converted responses. Native responses retain their bytes.
 func ConvertResponse(from, to Protocol, body []byte, model string) ([]byte, Usage, error) {
-	return ConvertResponseWithSignatures(from, to, body, model, nil, "")
+	return ConvertResponseWithOptions(from, to, body, model, ResponseOptions{})
 }
 
-// ConvertResponseWithSignatures additionally remembers Gemini tool signatures
-// under the visible call IDs emitted in the converted response.
-func ConvertResponseWithSignatures(from, to Protocol, body []byte, model string, signatures *SignatureCache, scope string) ([]byte, Usage, error) {
+// ConvertResponseWithOptions observes the upstream payload and remembers Gemini tool signatures.
+func ConvertResponseWithOptions(from, to Protocol, body []byte, model string, opts ResponseOptions) ([]byte, Usage, error) {
 	if !valid(from) || !valid(to) {
 		return nil, Usage{}, invalid("unknown response protocol")
 	}
@@ -33,6 +32,7 @@ func ConvertResponseWithSignatures(from, to Protocol, body []byte, model string,
 	if root["error"] != nil {
 		return nil, usage, NormalizeError(from, 0, body)
 	}
+	opts.observeReasoning(from, root)
 	if from == to {
 		return body, usage, nil
 	}
@@ -52,7 +52,7 @@ func ConvertResponseWithSignatures(from, to Protocol, body []byte, model string,
 	if err == nil && from == Gemini {
 		for _, block := range c.parts {
 			if block.kind == "call" {
-				signatures.Put(scope, block.id, text(block.native["thoughtSignature"]))
+				opts.Signatures.Put(opts.Scope, block.id, text(block.native["thoughtSignature"]))
 			}
 		}
 	}

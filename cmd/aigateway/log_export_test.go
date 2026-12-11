@@ -170,12 +170,13 @@ func TestLogExportAndAnonymousAnalysis(t *testing.T) {
 			}
 		}
 		var header struct {
-			Format   string `json:"format"`
-			Version  int    `json:"version"`
-			SourceID string `json:"source_id"`
+			Format                  string `json:"format"`
+			Version                 int    `json:"version"`
+			SourceID                string `json:"source_id"`
+			UpstreamReasoningSource string `json:"upstream_reasoning_source"`
 		}
 		next(&header)
-		if header.Format != "ai-gateway-request-logs" || header.Version != 1 || len(header.SourceID) != 32 || (sourceID != "" && sourceID != header.SourceID) {
+		if header.Format != "ai-gateway-request-logs" || header.Version != 1 || len(header.SourceID) != 32 || (sourceID != "" && sourceID != header.SourceID) || header.UpstreamReasoningSource != "response" {
 			t.Fatalf("wrong manifest: %+v", header)
 		}
 		sourceID = header.SourceID

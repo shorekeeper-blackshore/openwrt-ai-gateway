@@ -46,6 +46,7 @@ type Key struct {
 	Digest     string     `json:"digest,omitempty"`
 	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
 	TokenLimit int64      `json:"token_limit,omitempty"`
+	IPAccess   IPAccess   `json:"ip_access"`
 }
 
 type Data struct {
@@ -54,6 +55,7 @@ type Data struct {
 	Keys              []Key                      `json:"keys"`
 	Retention         Retention                  `json:"retention"`
 	ReasoningMappings protocol.ReasoningMappings `json:"reasoning_mappings,omitempty"`
+	IPAccess          IPAccess                   `json:"ip_access"`
 }
 
 type Store struct {
@@ -67,7 +69,11 @@ func Open(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	s := &Store{path: filepath.Join(dir, "config.json"), data: Data{Channels: []Channel{}, Models: []Model{}, Keys: []Key{}, Retention: Retention{MaxAgeDays: 7, MaxBytes: 1 << 20}}}
+	s := &Store{path: filepath.Join(dir, "config.json"), data: Data{
+		Channels: []Channel{}, Models: []Model{}, Keys: []Key{},
+		Retention: Retention{MaxAgeDays: 7, MaxBytes: 1 << 20},
+		IPAccess:  IPAccess{Mode: "off", Blacklist: []IPAccessEntry{}, Whitelist: []IPAccessEntry{}},
+	}}
 	b, err := os.ReadFile(s.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return s, nil
@@ -77,16 +83,23 @@ func Open(dir string) (*Store, error) {
 	}
 	stored := struct {
 		*Data
-		Retention RetentionInput `json:"retention"`
+		Retention RetentionInput  `json:"retention"`
+		IPAccess  json.RawMessage `json:"ip_access"`
 	}{Data: &s.data}
 	if err := json.Unmarshal(b, &stored); err != nil {
 		return nil, err
+	}
+	if stored.IPAccess != nil {
+		s.data.IPAccess, err = loadIPAccess(stored.IPAccess)
+		if err != nil {
+			return nil, err
+		}
 	}
 	s.data.Retention, err = stored.Retention.Parse(s.data.Retention, true)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.data.Validate(); err != nil {
+	if err := s.data.prepare(); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -94,6 +107,7 @@ func Open(dir string) (*Store, error) {
 
 func clone(d Data) Data {
 	d.ReasoningMappings = d.ReasoningMappings.Clone()
+	d.IPAccess = d.IPAccess.clone()
 	d.Channels = append([]Channel{}, d.Channels...)
 	d.Models = append([]Model{}, d.Models...)
 	d.Keys = append([]Key{}, d.Keys...)
@@ -102,6 +116,7 @@ func clone(d Data) Data {
 	}
 	for i := range d.Keys {
 		d.Keys[i].Models = append([]string{}, d.Keys[i].Models...)
+		d.Keys[i].IPAccess = d.Keys[i].IPAccess.clone()
 	}
 	return d
 }
@@ -109,6 +124,11 @@ func clone(d Data) Data {
 func (s *Store) Snapshot() Data {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	return s.snapshot()
+}
+
+// snapshot returns an independent copy while the caller holds the store lock.
+func (s *Store) snapshot() Data {
 	d := clone(s.data)
 	d.Retention = s.effectiveRetention(d.Retention)
 	return d
@@ -126,7 +146,7 @@ func (s *Store) Update(fn func(*Data) error) error {
 
 // save persists next while the caller holds the store lock.
 func (s *Store) save(next Data) error {
-	if err := next.Validate(); err != nil {
+	if err := next.prepare(); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(next, "", "  ")
@@ -171,7 +191,14 @@ func AtomicWrite(path string, b []byte) error {
 var idPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$`)
 var upstreamModelPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_./:@-]{0,255}$`)
 
-func (d Data) Validate() error {
+func (d *Data) prepare() error {
+	if err := d.IPAccess.prepare(); err != nil {
+		return err
+	}
+	return d.validate()
+}
+
+func (d Data) validate() error {
 	if d.ReasoningMappings != nil {
 		if err := d.ReasoningMappings.Validate(); err != nil {
 			return err
@@ -221,11 +248,18 @@ func (d Data) Validate() error {
 		}
 		models[m.ID] = true
 	}
-	for _, k := range d.Keys {
+	for i := range d.Keys {
+		k := &d.Keys[i]
+		if k.IPAccess.Mode == "" {
+			k.IPAccess = IPAccess{Mode: "off", Blacklist: []IPAccessEntry{}, Whitelist: []IPAccessEntry{}}
+		}
+		if err := k.IPAccess.prepare(); err != nil {
+			return fmt.Errorf("key %s IP access: %w", k.ID, err)
+		}
 		if !idPattern.MatchString(k.ID) || keys[k.ID] || len(k.Name) > 100 || strings.TrimSpace(k.Name) == "" {
 			return errors.New("无效或重复的 Key ID/名称")
 		}
-		if k.TokenLimit < 0 || k.TokenLimit > 1<<53-1 || (k.ExpiresAt != nil && k.ExpiresAt.IsZero()) {
+		if k.TokenLimit < 0 || (k.ExpiresAt != nil && k.ExpiresAt.IsZero()) {
 			return errors.New("无效的 Key 有效期或 Token 额度")
 		}
 		if !k.Deleted && len(k.Digest) != 64 {

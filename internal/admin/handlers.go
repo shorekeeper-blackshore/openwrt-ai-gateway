@@ -95,12 +95,13 @@ func removeModelRoutes(d *config.Data, ids []string, channelID string) error {
 }
 
 type keyInput struct {
-	Name       string     `json:"name"`
-	Models     []string   `json:"models"`
-	AllModels  bool       `json:"all_models"`
-	Enabled    bool       `json:"enabled"`
-	ExpiresAt  *time.Time `json:"expires_at"`
-	TokenLimit int64      `json:"token_limit"`
+	Name       string         `json:"name"`
+	Models     []string       `json:"models"`
+	AllModels  bool           `json:"all_models"`
+	Enabled    bool           `json:"enabled"`
+	ExpiresAt  *time.Time     `json:"expires_at"`
+	TokenLimit int64          `json:"token_limit"`
+	IPAccess   *ipAccessInput `json:"ip_access"`
 }
 
 func (s *Server) key(w http.ResponseWriter, r *http.Request, p string) {
@@ -125,13 +126,25 @@ func (s *Server) key(w http.ResponseWriter, r *http.Request, p string) {
 			return
 		}
 		token = "sk-" + token
-		k := config.Key{ID: id, Name: v.Name, Models: v.Models, AllModels: v.AllModels, Enabled: v.Enabled, Digest: config.Digest(token), ExpiresAt: v.ExpiresAt, TokenLimit: v.TokenLimit}
+		policy, policyErr := parseIPAccess(v.IPAccess)
+		if policyErr != nil {
+			s.fail(w, http.StatusBadRequest, policyErr.Error())
+			return
+		}
+		if v.IPAccess == nil {
+			policy = config.IPAccess{Mode: "off", Blacklist: []config.IPAccessEntry{}, Whitelist: []config.IPAccessEntry{}}
+		}
+		k := config.Key{ID: id, Name: v.Name, Models: v.Models, AllModels: v.AllModels, Enabled: v.Enabled, Digest: config.Digest(token), ExpiresAt: v.ExpiresAt, TokenLimit: v.TokenLimit, IPAccess: policy}
 		e = s.store.Update(func(d *config.Data) error { d.Keys = append(d.Keys, k); return nil })
 		if e != nil {
 			s.fail(w, 400, e.Error())
 			return
 		}
 		s.json(w, 201, map[string]string{"key": token, "id": id})
+		return
+	}
+	if keyID, ok := strings.CutSuffix(id, "/reset-quota"); ok {
+		s.resetKeyQuota(w, r, keyID)
 		return
 	}
 	if strings.HasSuffix(id, "/rotate") {
@@ -185,6 +198,11 @@ func (s *Server) key(w http.ResponseWriter, r *http.Request, p string) {
 	if !decode(w, r, &v) {
 		return
 	}
+	policy, policyErr := parseIPAccess(v.IPAccess)
+	if policyErr != nil {
+		s.fail(w, http.StatusBadRequest, policyErr.Error())
+		return
+	}
 	e := s.store.Update(func(d *config.Data) error {
 		for i := range d.Keys {
 			if d.Keys[i].ID == id && !d.Keys[i].Deleted {
@@ -194,6 +212,9 @@ func (s *Server) key(w http.ResponseWriter, r *http.Request, p string) {
 				d.Keys[i].Enabled = v.Enabled
 				d.Keys[i].ExpiresAt = v.ExpiresAt
 				d.Keys[i].TokenLimit = v.TokenLimit
+				if v.IPAccess != nil {
+					d.Keys[i].IPAccess = policy
+				}
 				return nil
 			}
 		}
@@ -201,6 +222,29 @@ func (s *Server) key(w http.ResponseWriter, r *http.Request, p string) {
 	})
 	s.storeResult(w, e)
 }
+func (s *Server) resetKeyQuota(w http.ResponseWriter, r *http.Request, id string) {
+	if r.Method != http.MethodPost {
+		s.fail(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	for _, key := range s.store.Snapshot().Keys {
+		if key.ID != id || key.Deleted {
+			continue
+		}
+		if s.metrics == nil {
+			s.fail(w, http.StatusServiceUnavailable, "额度计数不可用")
+			return
+		}
+		if err := s.metrics.ResetKeyQuota(id); err != nil {
+			s.fail(w, http.StatusInternalServerError, "重置密钥额度失败")
+			return
+		}
+		s.json(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	s.fail(w, http.StatusNotFound, "not found")
+}
+
 func removeString(a []string, x string) []string {
 	out := a[:0]
 	for _, v := range a {

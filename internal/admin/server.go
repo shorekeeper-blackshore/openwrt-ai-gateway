@@ -31,6 +31,8 @@ var webAssets embed.FS
 // Metrics is the narrow management-plane contract. Implementations may be nil; usage/log methods
 // return already aggregated, newest-first records and must bound their own storage work.
 type Metrics interface {
+	KeyQuotaTotals(keyIDs []string) map[string]int64
+	ResetKeyQuota(keyID string) error
 	Usage(keyID string, from, to time.Time) []UsageTotal
 	Logs(ctx context.Context, query LogQuery) LogPage
 	ExportLogs(context.Context, func(string, []ExportLogRecord) error) error
@@ -203,6 +205,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.deleteLogs(w, r)
 	case p == "/reasoning-mappings":
 		s.reasoningMappings(w, r)
+	case r.URL.Path == "/api/admin/ip-access":
+		s.ipAccess(w, r)
 	case p == "/retention" && r.Method == "PUT":
 		s.retention(w, r)
 	default:
@@ -431,11 +435,26 @@ func (s *Server) getConfig(w http.ResponseWriter) {
 		}
 		cs = append(cs, channelOut{c, set})
 	}
-	keys := make([]config.Key, 0, len(d.Keys))
+	type keyOut struct {
+		config.Key
+		IPAccess       any    `json:"ip_access"`
+		TokensConsumed string `json:"tokens_consumed,omitempty"`
+	}
+	keys := make([]keyOut, 0, len(d.Keys))
+	ids := make([]string, 0, len(d.Keys))
 	for _, k := range d.Keys {
 		if !k.Deleted {
 			k.Digest = ""
-			keys = append(keys, k)
+			keys = append(keys, keyOut{Key: k, IPAccess: ipAccessResponsePolicy(k.IPAccess)})
+			ids = append(ids, k.ID)
+		}
+	}
+	if s.metrics != nil && len(ids) != 0 {
+		totals := s.metrics.KeyQuotaTotals(ids)
+		for i := range keys {
+			if total, ok := totals[keys[i].ID]; ok {
+				keys[i].TokensConsumed = strconv.FormatInt(total, 10)
+			}
 		}
 	}
 	s.json(w, 200, map[string]any{"channels": cs, "models": d.Models, "keys": keys, "retention": d.Retention})

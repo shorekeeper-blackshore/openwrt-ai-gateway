@@ -10,27 +10,36 @@ OpenWrt AI Gateway 是面向 OpenWrt 24.10 及兼容 `opkg` 系统的 AI API 网
 
 > **版本与开源说明：** 本项目自 **1.0.0** 版本起以 **GNU GPL v3.0 或更高版本**开源。详见仓库中的 `LICENSE`。
 
+### v1.1.1 更新
+
+- **模型路由**：手动新增模型路由时，选择上游渠道会自动扫描并按渠道联想模型，也可继续手动填写。
+- **思考等级**：跨协议默认保留目标协议支持的同名等级。Anthropic 没有 `minimal`，默认用 `low`；Gemini 有 `XHIGH`、没有 `MAX`，因此 `xhigh` 和 `max` 都默认映射到 `XHIGH`。已保存的覆盖优先；具体模型支持情况可能不同。
+- **请求明细**：上游思考等级只取上游 JSON 响应或 SSE 中明确返回的等级。没有该字段时显示「未报告」，不会用发出的参数或思考 Token 数补填。升级前记下的发出等级不显示为上游返回等级。
+- **下游密钥**：额度可填写 `M`、`B`、`T`，例如 `1.5B`，并可单独重置额度计数。新增、编辑表单的保存和取消在顶部，启用开关位于名称下方；模型候选列表最多显示 10 条并独立滚动，已勾选模型排在前面，勾选「允许访问所有模型」后隐藏列表。
+- **全局 IP 黑白名单**：在侧边栏「IP 黑白名单」配置，支持多条 IPv4、IPv6、CIDR。黑名单与白名单独立保存，切换模式不清空条目；列表可搜索、查看地址范围、勾选启停，并对搜索结果全选或全不选。默认关闭。
+- **密钥 IP 黑白名单**：在密钥表单底部配置，默认关闭并继承全局规则。启用后，该密钥的 IP 判定只由自身规则决定，优先级高于全局：密钥白名单可放行被全局黑名单拒绝的 IP，密钥黑名单也可拒绝被全局白名单放行的 IP。
+
 ### v1.1.0 更新
 
-- **缓存 Token 与请求明细**：用量视图显示上游报告的缓存输入 Token。请求明细还可查看命中的上游渠道，以及下游请求和上游实际使用的思考等级。上游未报告缓存数据时，该值为未知。
+- **缓存 Token 与请求明细**：用量视图显示上游报告的缓存输入 Token。请求明细还可查看命中的上游渠道，以及下游请求的思考等级和上游思考等级信息。上游未报告缓存数据时，该值为未知。
 - **日志保留、NDJSON 导出与本地分析**：可设置保留天数和容量，导出当前保留的请求明细，并在浏览器内合并分析多份导出文件。
 
 ### 下载与安装（OpenWrt IPK / opkg）
 
-1. 前往 [GitHub Releases](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases) 下载与设备软件包架构匹配的 `luci-app-aigateway` IPK。若 v1.1.0 尚无相应附件，可按本文的源码构建步骤生成。
+1. 前往 [GitHub Releases](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases) 下载与设备软件包架构匹配的 `luci-app-aigateway` IPK。若 v1.1.1 尚无相应附件，可按本文的源码构建步骤生成。
 2. 在 LuCI 的软件包页面上传安装，或通过 SSH 执行：
 
    ```sh
    # 示例文件名适用于 aarch64_cortex-a53，其他设备请替换为实际下载的文件名。
    opkg update
-   opkg install /tmp/luci-app-aigateway_1.1.0-1_aarch64_cortex-a53.ipk
+   opkg install /tmp/luci-app-aigateway_1.1.1-1_aarch64_cortex-a53.ipk
    ```
 
 3. 安装后进入 **服务 → AI Gateway**，设置管理密码、启用服务并保存应用。
 
 安装包包含 AI Gateway 服务和 LuCI 配置界面，适用于使用 `opkg`、LuCI 与 ucode 的 OpenWrt 发行版（例如 OpenWrt 24.10）。请按设备执行 `opkg print-architecture` 确认架构，不要仅根据 CPU 名称猜选。
 
-### 从 v1.0.0 升级到 v1.1.0
+### 从 v1.1.0 升级到 v1.1.1
 
 1. 执行 `/etc/init.d/aigateway stop`，再备份 `/etc/config/aigateway` 与整个 `/etc/aigateway/`。后者包含渠道、密钥配置及 `usage.db` 用量数据库。将备份保存到受保护的位置。
 2. 用上述 `opkg install /tmp/…ipk` 命令直接安装匹配架构的新包。安装后检查 LuCI 设置并执行 `/etc/init.d/aigateway restart`。
@@ -96,7 +105,7 @@ OpenAI Responses 同样使用 Bearer Key。Anthropic 客户端可使用 `x-api-k
 
 ### 架构与已知验证状态
 
-v1.1.0 沿用 v1.0.0 的四种 IPK 架构：`aarch64_cortex-a53`、`aarch64_cortex-a72`、`aarch64_generic`、`x86_64`。v1.0.0 曾在 `aarch64_cortex-a53` 真机上验证。v1.1.0 的四种 IPK 均已通过交叉构建和包校验，尚未重新进行真机安装测试。[v1.1.0 下载](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.0)。 若安装失败，请提供设备型号、`opkg print-architecture` 输出和安装日志。
+v1.1.1 沿用 v1.1.0 的四种 IPK 架构：`aarch64_cortex-a53`、`aarch64_cortex-a72`、`aarch64_generic`、`x86_64`。`aarch64_cortex-a53` 曾在真机上验证。v1.1.1 的四种 IPK 均已通过交叉构建和包校验，尚未重新进行真机安装测试。[v1.1.1 下载](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.1)。 若安装失败，请提供设备型号、`opkg print-architecture` 输出和安装日志。
 
 ### 故障排查
 
@@ -113,8 +122,8 @@ v1.1.0 沿用 v1.0.0 的四种 IPK 架构：`aarch64_cortex-a53`、`aarch64_cort
 需要 Go 1.24 或更新版本及 Python 3。示例：
 
 ```sh
-python3 openwrt/build-ipk.py --arch aarch64_cortex-a53 --version 1.1.0-1
-python3 openwrt/build-ipk.py --arch x86_64 --version 1.1.0-1
+python3 openwrt/build-ipk.py --arch aarch64_cortex-a53 --version 1.1.1-1
+python3 openwrt/build-ipk.py --arch x86_64 --version 1.1.1-1
 
 go test -race ./...
 go vet ./...
@@ -134,6 +143,15 @@ OpenWrt AI Gateway is an AI API gateway for OpenWrt 24.10 and compatible `opkg` 
 
 > **Version and license:** Starting with version **1.0.0**, this project is released under the **GNU GPL, version 3 or later**. See `LICENSE` in the repository.
 
+### What's new in v1.1.1
+
+- **Model routes.** When adding a route manually, selecting an upstream channel scans and suggests that channel's models; you can still enter one yourself.
+- **Reasoning levels.** Cross-protocol defaults keep a supported level with the same name. Anthropic has no `minimal`, so it defaults to `low`; Gemini has `XHIGH` and no `MAX`, so `xhigh` and `max` both default to `XHIGH`. Saved overrides take precedence.
+- **Request details.** The upstream reasoning level comes only from an explicit level in the upstream JSON response or SSE. Without that field it is shown as not reported; the outbound effort and thinking token counts are not substituted.
+- **Downstream keys.** Quotas accept `M`, `B`, and `T` suffixes and each key's counter can be reset separately. Save and Cancel are at the top of the add/edit form, with Enabled below Name. The model list scrolls independently and shows at most 10 rows; selected models appear first, and allowing all models hides the list.
+- **Global IP access lists.** Configure them from the sidebar. Blacklist and whitelist are saved separately and are not cleared when the mode changes. Entries accept IPv4, IPv6, or CIDR and support search, address ranges, per-row toggles, and select-all over the search results. The policy is off by default.
+- **Key IP access lists.** Configure them at the bottom of the key form. Keys inherit the global policy by default. When active, the key's own policy decides its IP access with higher priority than the global policy: a key whitelist can admit an IP denied globally, and a key blacklist can deny an IP allowed globally.
+
 ### What's new in v1.1.0
 
 - **Cached input tokens and request details.** The usage view shows upstream-reported cached input tokens. Request details also show the upstream channel and the reasoning levels requested downstream and sent upstream. Missing cache counts are shown as unknown.
@@ -141,20 +159,20 @@ OpenWrt AI Gateway is an AI API gateway for OpenWrt 24.10 and compatible `opkg` 
 
 ### Download and install (OpenWrt IPK / opkg)
 
-1. Download the `luci-app-aigateway` IPK for your device's OpenWrt package architecture from [GitHub Releases](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases). If the matching v1.1.0 asset is unavailable, follow the build instructions below.
+1. Download the `luci-app-aigateway` IPK for your device's OpenWrt package architecture from [GitHub Releases](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases). If the matching v1.1.1 asset is unavailable, follow the build instructions below.
 2. Upload and install it from LuCI's software page, or run over SSH:
 
    ```sh
    # Replace this example filename with the one you downloaded.
    opkg update
-   opkg install /tmp/luci-app-aigateway_1.1.0-1_aarch64_cortex-a53.ipk
+   opkg install /tmp/luci-app-aigateway_1.1.1-1_aarch64_cortex-a53.ipk
    ```
 
 3. Open **Services → AI Gateway**, set an administration password, enable the service, and save/apply.
 
 The package includes the gateway service and LuCI configuration interface. It is intended for OpenWrt distributions using `opkg`, LuCI, and ucode (for example, OpenWrt 24.10). Run `opkg print-architecture` on your router to identify the correct package; do not choose based on the CPU name alone.
 
-### Upgrade from v1.0.0 to v1.1.0
+### Upgrade from v1.1.0 to v1.1.1
 
 1. Run `/etc/init.d/aigateway stop` and back up `/etc/config/aigateway` and the entire `/etc/aigateway/` directory. The latter contains channel and key configuration and the `usage.db` database. Keep the backup in a protected location.
 2. Install the new IPK for your architecture with `opkg install` as shown above. Review the LuCI settings and run `/etc/init.d/aigateway restart`.
@@ -220,7 +238,7 @@ New and rotated downstream keys use the `sk-` prefix; existing `aigw_` keys rema
 
 ### Architectures and test status
 
-v1.1.0 uses the same four IPK architectures as v1.0.0: `aarch64_cortex-a53`, `aarch64_cortex-a72`, `aarch64_generic`, and `x86_64`. v1.0.0 was tested on `aarch64_cortex-a53` hardware. All four v1.1.0 packages passed cross-build and package validation. Hardware installation testing is pending for v1.1.0. [v1.1.0 downloads](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.0). If installation fails, provide your device model, the output of `opkg print-architecture`, and the installation log.
+v1.1.1 uses the same four IPK architectures as v1.1.0: `aarch64_cortex-a53`, `aarch64_cortex-a72`, `aarch64_generic`, and `x86_64`. `aarch64_cortex-a53` has been tested on hardware. All four v1.1.1 packages passed cross-build and package validation; hardware installation is still pending for v1.1.1. [v1.1.1 downloads](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.1). If installation fails, provide your device model, the output of `opkg print-architecture`, and the installation log.
 
 ### Troubleshooting
 
@@ -237,8 +255,8 @@ v1.1.0 uses the same four IPK architectures as v1.0.0: `aarch64_cortex-a53`, `aa
 Requires Go 1.24 or newer and Python 3. Example commands:
 
 ```sh
-python3 openwrt/build-ipk.py --arch aarch64_cortex-a53 --version 1.1.0-1
-python3 openwrt/build-ipk.py --arch x86_64 --version 1.1.0-1
+python3 openwrt/build-ipk.py --arch aarch64_cortex-a53 --version 1.1.1-1
+python3 openwrt/build-ipk.py --arch x86_64 --version 1.1.1-1
 
 go test -race ./...
 go vet ./...

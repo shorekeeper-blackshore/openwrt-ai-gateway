@@ -45,8 +45,23 @@ type RequestOptions struct {
 	Stream            *bool
 	GeminiSignature   func(callID string) string
 	ReasoningMappings ReasoningMappings
-	// ObserveReasoning receives the target payload's reasoning setting on successful conversion.
+}
+
+// ResponseOptions configures observation of the original provider payload and
+// storage of Gemini tool signatures against the visible call IDs.
+type ResponseOptions struct {
+	Signatures *SignatureCache
+	Scope      string
+	// ObserveReasoning receives only explicit, recognized upstream response levels.
 	ObserveReasoning func(string)
+}
+
+func (o ResponseOptions) observeReasoning(p Protocol, root object) {
+	if o.ObserveReasoning != nil {
+		if level := reportedReasoningLevel(p, root); level != "" {
+			o.ObserveReasoning(level)
+		}
+	}
 }
 
 type Usage struct {

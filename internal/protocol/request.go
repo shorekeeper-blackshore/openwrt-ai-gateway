@@ -143,29 +143,16 @@ func ConvertRequest(from, to Protocol, body []byte, opts RequestOptions) ([]byte
 	if opts.Stream != nil {
 		info.Stream = *opts.Stream
 	}
-	marshal := func(payload object) ([]byte, error) {
-		encoded, err := json.Marshal(payload)
-		if err == nil && opts.ObserveReasoning != nil {
-			opts.ObserveReasoning(reasoningLogValue(to, payload))
-		}
-		return encoded, err
-	}
-	passthrough := func() ([]byte, error) {
-		if opts.ObserveReasoning != nil {
-			opts.ObserveReasoning(info.Reasoning)
-		}
-		return body, nil
-	}
 	if from == to {
 		if to == Gemini {
 			if root["model"] == nil && root["stream"] == nil {
-				return passthrough()
+				return body, nil
 			}
 			delete(root, "model")
 			delete(root, "stream")
 		} else {
 			if (opts.Model == "" || opts.Model == text(root["model"])) && (opts.Stream == nil || *opts.Stream == flag(root["stream"])) {
-				return passthrough()
+				return body, nil
 			}
 			if opts.Model != "" {
 				root["model"] = opts.Model
@@ -174,7 +161,7 @@ func ConvertRequest(from, to Protocol, body []byte, opts RequestOptions) ([]byte
 				root["stream"] = *opts.Stream
 			}
 		}
-		return marshal(root)
+		return json.Marshal(root)
 	}
 	for _, capability := range info.RequiredCapabilities {
 		switch capability {
@@ -211,7 +198,7 @@ func ConvertRequest(from, to Protocol, body []byte, opts RequestOptions) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	return marshal(out)
+	return json.Marshal(out)
 }
 
 func checkCrossRequest(from, to Protocol, root object) error {

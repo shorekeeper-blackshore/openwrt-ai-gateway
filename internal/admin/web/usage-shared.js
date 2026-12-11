@@ -64,12 +64,12 @@
     responses:'OpenAI Responses', anthropic_messages:'Anthropic Messages', anthropic:'Anthropic', gemini:'Gemini'
   };
   const reasoning = value => value === 'unspecified' ? '未指定' : value === 'unknown' ? '未知' : value || '—';
-  const logHeadings = Object.freeze(['时间', 'IP', '密钥', '模型', '上游渠道', '协议', '下游思考等级', '上游思考等级', '状态', '输入 Token', '缓存命中', '输出 Token', '合计 Token', '耗时(ms)']);
+  const logHeadings = Object.freeze(['时间', 'IP', '密钥', '模型', '上游渠道', '协议', '下游思考等级', '上游返回思考等级', '状态', '输入 Token', '缓存命中', '输出 Token', '合计 Token', '耗时(ms)']);
   function logCells(row) {
     const usage = value => row.usage_known ? token(value ?? 0) : '未知';
     const protocol = Object.hasOwn(protocols, row.protocol) ? protocols[row.protocol] : row.protocol;
     return [row.time, row.ip, row.key_name || row.key_id, row.model || '—', row.channel || '—',
-      protocol || '—', reasoning(row.downstream_reasoning), reasoning(row.upstream_reasoning), row.status,
+      protocol || '—', reasoning(row.downstream_reasoning), row.upstream_reasoning || '未报告', row.status,
       usage(row.input_tokens), row.usage_known ? token(row.cached_input_tokens) : '未知',
       usage(row.output_tokens), usage(row.total_tokens), grouped(row.duration_ms)];
   }

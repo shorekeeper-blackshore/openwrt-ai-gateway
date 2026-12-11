@@ -25,7 +25,7 @@ func TestSignatureCacheBoundedAndScoped(t *testing.T) {
 func TestConvertResponseCapturesGeminiSignatureByVisibleCallID(t *testing.T) {
 	cache := NewSignatureCache(10, time.Minute)
 	body := []byte(`{"responseId":"r","candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":{}},"thoughtSignature":"opaque-sig"}]},"finishReason":"STOP"}]}`)
-	out, _, err := ConvertResponseWithSignatures(Gemini, OpenAIChat, body, "model", cache, "key/route")
+	out, _, err := ConvertResponseWithOptions(Gemini, OpenAIChat, body, "model", ResponseOptions{Signatures: cache, Scope: "key/route"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +48,7 @@ func TestConvertStreamCapturesGeminiSignature(t *testing.T) {
 	stream := `data: {"responseId":"stream-r","candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":{}},"thoughtSignature":"stream-sig"}]}}]}` + "\n\n" +
 		`data: {"candidates":[{"finishReason":"STOP"}]}` + "\n\n"
 	var out strings.Builder
-	if _, err := ConvertStreamWithSignatures(Gemini, OpenAIChat, strings.NewReader(stream), &out, "model", cache, "key/route"); err != nil {
+	if _, err := ConvertStreamWithOptions(Gemini, OpenAIChat, strings.NewReader(stream), &out, "model", ResponseOptions{Signatures: cache, Scope: "key/route"}); err != nil {
 		t.Fatal(err)
 	}
 	if got := cache.Get("key/route", "call_stream-r_0"); got != "stream-sig" {

@@ -54,6 +54,7 @@
 
   async function processFile(file, signal, add) {
     let source;
+    let upstreamReasoningFromResponse = false;
     let count = 0;
     let lastID = 0n;
     let complete = false;
@@ -65,6 +66,7 @@
           throw new Error('日志格式或版本无效');
         }
         source = row.source_id;
+        upstreamReasoningFromResponse = row.upstream_reasoning_source === 'response';
         continue;
       }
       if (complete) throw new Error('日志结束标记后仍有内容');
@@ -78,7 +80,10 @@
       if (id <= lastID) throw new Error('日志记录编号顺序无效');
       lastID = id;
       count++;
-      add?.(source, id, row);
+      if (add) {
+        if (!upstreamReasoningFromResponse) delete row.upstream_reasoning;
+        add(source, id, row);
+      }
     }
     if (!complete) throw new Error('日志文件不完整');
   }

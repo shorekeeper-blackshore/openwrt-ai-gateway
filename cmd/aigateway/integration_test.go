@@ -97,7 +97,7 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 			if err := json.Unmarshal(raw, &out); err != nil {
 				t.Fatal(err)
 			}
-			if out.Defaults[protocol.Chat][protocol.Gemini]["max"] != "high" {
+			if out.Defaults[protocol.Chat][protocol.Gemini]["max"] != "xhigh" || out.Defaults[protocol.Chat][protocol.AnthropicMessages]["max"] != "max" {
 				t.Fatalf("incorrect defaults: %s", raw)
 			}
 			return out
@@ -112,7 +112,7 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 		} {
 			call("PUT", path, json.RawMessage(payload), 400)
 		}
-		const custom = `{"overrides":{"openai_chat":{"gemini":{"max":"low"},"anthropic_messages":{"max":"medium"}},"openai_responses":{"gemini":{"max":"medium"}}}}`
+		const custom = `{"overrides":{"openai_chat":{"gemini":{"max":"low","xhigh":"xhigh"},"anthropic_messages":{"max":"medium"}},"openai_responses":{"gemini":{"max":"medium"}}}}`
 		if read(call("PUT", path, json.RawMessage(custom), 200)).Overrides[protocol.Chat][protocol.Gemini]["max"] != "low" {
 			t.Fatal("saved override missing from response")
 		}
@@ -153,6 +153,12 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 			}
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
+		switch effort {
+		case "low":
+			_, _ = io.WriteString(w, "data: {\"choices\":[],\"reasoning_effort\":\"medium\"}\n\n")
+		case "max":
+			_, _ = io.WriteString(w, "data: {\"choices\":[],\"reasoning_effort\":\"high\"}\n\n")
+		}
 		_, _ = io.WriteString(w, "data: {\"id\":\"chat-test\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chat-test\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"id\":\"chat-test\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":5,\"total_tokens\":12}}\n\ndata: [DONE]\n\n")
 	}))
 	defer upstream.Close()
@@ -235,11 +241,11 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 		t.Fatalf("batch did not preserve the unrelated route and whitelist entry: models=%d, whitelist=%v", len(data.Models), data.Keys[0].Models)
 	}
 	checkInference(200)
-	t.Run("reasoning logs match request and upstream payload", func(t *testing.T) {
+	t.Run("reasoning logs use upstream responses, not forwarded requests", func(t *testing.T) {
 		const path = "/api/admin/reasoning-mappings"
 		const cross = `{"model":"demo","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"adaptive"},"output_config":{"effort":"max"}}`
 		const native = `{"model":"demo","stream":true,"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"xhigh"}`
-		check := func(endpoint, body, downstream, upstream string) {
+		check := func(endpoint, body, downstream, forwarded, upstream string) {
 			t.Helper()
 			request := httptest.NewRequest("POST", endpoint, strings.NewReader(body))
 			request.Header.Set("Authorization", "Bearer "+key["key"])
@@ -250,11 +256,11 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 			}
 			select {
 			case got := <-forwardedEfforts:
-				if got != upstream {
-					t.Fatalf("forwarded effort %q, want %q", got, upstream)
+				if got != forwarded {
+					t.Fatalf("forwarded effort %q, want %q", got, forwarded)
 				}
 			default:
-				if upstream != "unspecified" {
+				if forwarded != "" {
 					t.Fatal("upstream request omitted effort")
 				}
 			}
@@ -268,12 +274,12 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 			}
 		}
 		call("PUT", path, json.RawMessage(`{"overrides":{"anthropic_messages":{"openai_chat":{"max":"low"}},"openai_chat":{"anthropic_messages":{"xhigh":"low"}}}}`), 200)
-		check("/v1/messages", cross, "max", "low")
-		check("/v1/chat/completions", native, "xhigh", "xhigh")
-		check("/v1/chat/completions", strings.Replace(native, `"reasoning_effort":"xhigh"`, `"thinking":{"type":"enabled"}`, 1), "enabled", "enabled")
-		check("/v1/messages", strings.Replace(cross, `,"thinking":{"type":"adaptive"},"output_config":{"effort":"max"}`, "", 1), "unspecified", "unspecified")
+		check("/v1/messages", cross, "max", "low", "medium")
+		check("/v1/chat/completions", native, "xhigh", "xhigh", "")
+		check("/v1/chat/completions", strings.Replace(native, `"reasoning_effort":"xhigh"`, `"thinking":{"type":"enabled"}`, 1), "enabled", "enabled", "")
+		check("/v1/messages", strings.Replace(cross, `,"thinking":{"type":"adaptive"},"output_config":{"effort":"max"}`, "", 1), "unspecified", "", "")
 		call("DELETE", path, nil, 200)
-		check("/v1/messages", cross, "max", "high")
+		check("/v1/messages", cross, "max", "max", "high")
 	})
 	call("PUT", "/api/admin/channels/other", config.Channel{Name: "Other", Protocol: "chat", BaseURL: upstream.URL}, 200)
 	call("PUT", "/api/admin/models/other-model", config.Model{ChannelID: "other", UpstreamModel: "other", Enabled: true}, 200)

@@ -19,9 +19,10 @@ type ExportLogRecord struct {
 }
 
 type logExportHeader struct {
-	Format   string `json:"format"`
-	Version  int    `json:"version"`
-	SourceID string `json:"source_id"`
+	Format                  string `json:"format"`
+	Version                 int    `json:"version"`
+	SourceID                string `json:"source_id"`
+	UpstreamReasoningSource string `json:"upstream_reasoning_source"`
 }
 
 func (s *Server) exportLogs(w http.ResponseWriter, r *http.Request) {
@@ -44,7 +45,7 @@ func (s *Server) exportLogs(w http.ResponseWriter, r *http.Request) {
 		var page bytes.Buffer
 		encoder := json.NewEncoder(&page)
 		if !started {
-			header := logExportHeader{Format: "ai-gateway-request-logs", Version: 1, SourceID: source}
+			header := logExportHeader{Format: "ai-gateway-request-logs", Version: 1, SourceID: source, UpstreamReasoningSource: "response"}
 			if err := encoder.Encode(header); err != nil {
 				return err
 			}

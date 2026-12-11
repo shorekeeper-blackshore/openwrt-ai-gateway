@@ -57,13 +57,17 @@ func TestConvertReasoningAllDirections(t *testing.T) {
 					var wantField string
 					switch to {
 					case OpenAIChat:
-						wantField = `"reasoning_effort":"high"`
+						wantField = `"reasoning_effort":"` + effort + `"`
 					case OpenAIResponses:
-						wantField = `"reasoning":{"effort":"high"}`
+						wantField = `"reasoning":{"effort":"` + effort + `"}`
 					case AnthropicMessages:
-						wantField = `"output_config":{"effort":"high"}`
+						wantField = `"output_config":{"effort":"` + effort + `"}`
 					case Gemini:
-						wantField = `"thinkingLevel":"HIGH"`
+						level := strings.ToUpper(effort)
+						if effort == "max" {
+							level = "XHIGH"
+						}
+						wantField = `"thinkingLevel":"` + level + `"`
 					}
 					if !strings.Contains(string(body), wantField) {
 						t.Fatalf("expected %s in %s", wantField, body)
@@ -128,7 +132,7 @@ func TestConvertMinimalReasoningDefaults(t *testing.T) {
 	const responses = `{"model":"m","input":"hi","reasoning":{"effort":"minimal"}}`
 	const gemini = `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"MINIMAL"}}}`
 	const claudeLow = `"output_config":{"effort":"low"}`
-	const geminiLow = `"thinkingLevel":"LOW"`
+	const geminiMinimal = `"thinkingLevel":"MINIMAL"`
 	defaults := DefaultReasoningMappings()
 	for _, tc := range []struct {
 		from, to    Protocol
@@ -137,8 +141,8 @@ func TestConvertMinimalReasoningDefaults(t *testing.T) {
 	}{
 		{OpenAIChat, AnthropicMessages, chat, "low", claudeLow},
 		{OpenAIResponses, AnthropicMessages, responses, "low", claudeLow},
-		{OpenAIChat, Gemini, chat, "low", geminiLow},
-		{OpenAIResponses, Gemini, responses, "low", geminiLow},
+		{OpenAIChat, Gemini, chat, "minimal", geminiMinimal},
+		{OpenAIResponses, Gemini, responses, "minimal", geminiMinimal},
 		{Gemini, AnthropicMessages, gemini, "low", claudeLow},
 		{Gemini, OpenAIChat, gemini, "minimal", `"reasoning_effort":"minimal"`},
 		{OpenAIChat, OpenAIResponses, chat, "minimal", `"reasoning":{"effort":"minimal"}`},
@@ -169,7 +173,7 @@ func TestConvertReasoningWithOverrides(t *testing.T) {
 		{OpenAIChat, Gemini, chat, `"thinkingLevel":"LOW"`},
 		{OpenAIResponses, Gemini, responses, `"thinkingLevel":"MEDIUM"`},
 		{OpenAIChat, AnthropicMessages, chat, `"output_config":{"effort":"xhigh"}`},
-		{OpenAIChat, OpenAIResponses, chat, `"reasoning":{"effort":"high"}`},
+		{OpenAIChat, OpenAIResponses, chat, `"reasoning":{"effort":"max"}`},
 		{OpenAIChat, Gemini, strings.Replace(chat, `"max"`, `"minimal"`, 1), `"thinkingLevel":"MINIMAL"`},
 	} {
 		got, err := ConvertRequest(tc.from, tc.to, []byte(tc.body), opts)

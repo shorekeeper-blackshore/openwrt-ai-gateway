@@ -42,6 +42,7 @@
           <button type="button" data-page="keys">下游密钥</button>
           <button type="button" data-page="usage">用量统计</button>
           <button type="button" data-page="logs">请求日志</button>
+          <button type="button" data-page="ip-access">IP 黑白名单</button>
           <button type="button" data-page="settings">设置</button>
         </nav>
         <button id="logout" class="logout" type="button">退出登录</button>
@@ -70,7 +71,7 @@
     <form id="editor-form" method="dialog">
       <div id="editor-fields"></div>
       <p id="editor-error" class="error" role="alert"></p>
-      <div class="actions">
+      <div id="editor-actions" class="actions">
         <button id="cancel-editor" type="button">取消</button>
         <button class="primary" type="submit">保存</button>
       </div>
