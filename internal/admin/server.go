@@ -122,6 +122,7 @@ type Server struct {
 	ticketDir               string
 	location                *time.Location
 	metrics                 Metrics
+	circuitHistory          CircuitHistoryProvider
 	exportingLogs           atomic.Bool
 	exportingUpstreamErrors atomic.Bool
 	mu                      sync.Mutex
@@ -130,11 +131,17 @@ type Server struct {
 	global                  []time.Time
 }
 
-func New(store *config.Store, passwordFile string, location *time.Location, metrics Metrics) http.Handler {
+func New(store *config.Store, passwordFile string, location *time.Location, metrics Metrics, history ...CircuitHistoryProvider) http.Handler {
 	if location == nil {
 		location = time.UTC
 	}
 	s := &Server{store: store, modelScanner: gateway.New(store, nil), passwordFile: passwordFile, ticketDir: filepath.Join(filepath.Dir(passwordFile), "luci-tickets"), location: location, metrics: metrics, sessions: map[string]session{}, attempts: map[string][]time.Time{}}
+	if len(history) > 0 {
+		s.circuitHistory = history[0]
+		if handler, ok := history[0].(*gateway.Handler); ok {
+			s.modelScanner = handler
+		}
+	}
 	return s
 }
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -220,10 +227,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.reasoningMappings(w, r)
 	case p == "/reasoning-budget":
 		s.reasoningBudget(w, r)
+	case r.URL.Path == "/api/admin/circuit-breaker":
+		s.circuitBreaker(w, r)
 	case r.URL.Path == "/api/admin/ip-access":
 		s.ipAccess(w, r)
 	case p == "/retention" && r.Method == "PUT":
 		s.retention(w, r)
+	case p == "/concurrency" && r.Method == "PUT":
+		s.setConcurrency(w, r)
 	default:
 		s.fail(w, 404, "not found")
 	}
@@ -472,7 +483,30 @@ func (s *Server) getConfig(w http.ResponseWriter) {
 			}
 		}
 	}
-	s.json(w, 200, map[string]any{"channels": cs, "models": d.Models, "keys": keys, "retention": d.Retention})
+	s.json(w, 200, map[string]any{"channels": cs, "models": d.Models, "keys": keys, "retention": d.Retention,
+		"max_concurrent_requests": strconv.Itoa(d.MaxConcurrentRequests)})
+}
+
+func (s *Server) setConcurrency(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		MaxConcurrentRequests json.RawMessage `json:"max_concurrent_requests"`
+	}
+	if !decode(w, r, &input) {
+		return
+	}
+	limit, err := strconv.Atoi(strings.Trim(string(input.MaxConcurrentRequests), `"`))
+	if err != nil || limit < 0 {
+		s.fail(w, 400, "请输入非负整数，0 表示不限")
+		return
+	}
+	if err := s.store.Update(func(d *config.Data) error {
+		d.MaxConcurrentRequests = limit
+		return nil
+	}); err != nil {
+		s.fail(w, 500, "无法保存并发设置")
+		return
+	}
+	s.json(w, 200, map[string]string{"max_concurrent_requests": strconv.Itoa(limit)})
 }
 func newID() (string, error) {
 	b := make([]byte, 12)

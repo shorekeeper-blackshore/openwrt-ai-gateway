@@ -50,13 +50,15 @@ type Key struct {
 }
 
 type Data struct {
-	Channels          []Channel                       `json:"channels"`
-	Models            []Model                         `json:"models"`
-	Keys              []Key                           `json:"keys"`
-	Retention         Retention                       `json:"retention"`
-	ReasoningMappings protocol.ReasoningMappings      `json:"reasoning_mappings,omitempty"`
-	ReasoningBudget   *protocol.ReasoningBudgetPolicy `json:"reasoning_budget,omitempty"`
-	IPAccess          IPAccess                        `json:"ip_access"`
+	MaxConcurrentRequests int                             `json:"max_concurrent_requests"`
+	CircuitBreaker        CircuitBreakerPolicy            `json:"circuit_breaker"`
+	Channels              []Channel                       `json:"channels"`
+	Models                []Model                         `json:"models"`
+	Keys                  []Key                           `json:"keys"`
+	Retention             Retention                       `json:"retention"`
+	ReasoningMappings     protocol.ReasoningMappings      `json:"reasoning_mappings,omitempty"`
+	ReasoningBudget       *protocol.ReasoningBudgetPolicy `json:"reasoning_budget,omitempty"`
+	IPAccess              IPAccess                        `json:"ip_access"`
 }
 
 type Store struct {
@@ -72,8 +74,10 @@ func Open(dir string) (*Store, error) {
 	}
 	s := &Store{path: filepath.Join(dir, "config.json"), data: Data{
 		Channels: []Channel{}, Models: []Model{}, Keys: []Key{},
-		Retention: Retention{MaxAgeDays: 7, MaxBytes: 1 << 20, UpstreamErrorLogMaxBytes: DefaultUpstreamErrorLogMaxBytes},
-		IPAccess:  IPAccess{Mode: "off", Blacklist: []IPAccessEntry{}, Whitelist: []IPAccessEntry{}},
+		CircuitBreaker:        DefaultCircuitBreakerPolicy(),
+		MaxConcurrentRequests: 8,
+		Retention:             Retention{MaxAgeDays: 7, MaxBytes: 1 << 20, UpstreamErrorLogMaxBytes: DefaultUpstreamErrorLogMaxBytes},
+		IPAccess:              IPAccess{Mode: "off", Blacklist: []IPAccessEntry{}, Whitelist: []IPAccessEntry{}},
 	}}
 	b, err := os.ReadFile(s.path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -108,6 +112,7 @@ func Open(dir string) (*Store, error) {
 }
 
 func clone(d Data) Data {
+	d.CircuitBreaker.FallbackModels = append([]string{}, d.CircuitBreaker.FallbackModels...)
 	d.ReasoningMappings = d.ReasoningMappings.Clone()
 	if d.ReasoningBudget != nil {
 		policy := d.ReasoningBudget.Clone()
@@ -125,6 +130,12 @@ func clone(d Data) Data {
 		d.Keys[i].IPAccess = d.Keys[i].IPAccess.clone()
 	}
 	return d
+}
+
+func (s *Store) MaxConcurrentRequests() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.data.MaxConcurrentRequests
 }
 
 func (s *Store) Snapshot() Data {
@@ -205,6 +216,12 @@ func (d *Data) prepare() error {
 }
 
 func (d Data) validate() error {
+	if d.MaxConcurrentRequests < 0 {
+		return errors.New("全局并发数不能为负数")
+	}
+	if err := d.CircuitBreaker.Validate(); err != nil {
+		return err
+	}
 	if d.ReasoningMappings != nil {
 		if err := d.ReasoningMappings.Validate(); err != nil {
 			return err

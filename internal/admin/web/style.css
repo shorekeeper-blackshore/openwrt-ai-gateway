@@ -122,6 +122,15 @@ form .editor-actions-top { margin:0 0 14px; }
 .reasoning-budget-section .toolbar { margin-bottom:8px; }
 .reasoning-budget-section input,.reasoning-budget-section select { min-width:90px; }
 .reasoning-budget-status { margin-top:12px; }
+.circuit-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr)); gap:0 14px; max-width:580px; }
+.circuit-policy h3 { margin:8px 0; }
+.circuit-fallback-list { margin:12px 0; padding-inline-start:24px; }
+.circuit-fallback-list > li { padding:8px 0; }
+.circuit-fallback-list > li + li { border-top:1px solid var(--line); }
+.circuit-fallback-list > li > span,.circuit-model-counts { overflow-wrap:anywhere; }
+.circuit-fallback-list .actions { display:inline-flex; justify-content:flex-start; width:auto; margin:4px 0 4px 12px; }
+.circuit-add { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:8px; max-width:580px; margin:12px 0 16px; }
+.circuit-add select { min-width:0; width:100%; }
 @media(max-width:980px) {
   .shell { grid-template-columns:190px minmax(0,1fr); }
   main { padding:24px; }

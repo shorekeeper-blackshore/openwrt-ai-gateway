@@ -11,6 +11,7 @@ const pages = {
   channels: ['上游渠道', '维护上游服务连接及认证信息'],
   routes: ['模型路由', '管理公开模型与上游模型映射'],
   reasoning: ['思考等级映射', '配置跨协议思考等级映射和思考预算转换'],
+  'circuit-breaker': ['渠道熔断', '配置上游渠道熔断与模型兜底，查看熔断历史'],
   keys: ['下游密钥', '管理客户端访问权限与模型白名单'],
   usage: ['用量统计', '按下游密钥和模型查看请求、Token 和缓存用量'],
   logs: ['请求日志', '查询请求记录'],
@@ -85,7 +86,12 @@ function showApp() {
   navigate(state.page,{refreshLogFilters:true});
   if (autoRefreshTimer) clearInterval(autoRefreshTimer);
   autoRefreshTimer = setInterval(()=>{
-    if (navigating || autoRefreshBusy || !refreshPages.has(state.page) || !canAutoRefresh()) return;
+    if (navigating || $('app').hidden || document.hidden) return;
+    if (state.page === 'circuit-breaker') {
+      void refreshCircuitHistory();
+      return;
+    }
+    if (autoRefreshBusy || !refreshPages.has(state.page) || !canAutoRefresh()) return;
     autoRefreshBusy = true;
     refreshData().finally(() => { autoRefreshBusy = false; });
   },10000);
@@ -1298,6 +1304,36 @@ function logAnalysisControl(exceptions = false, label = '离线分析', createCo
   const href = exceptions ? '/analysis.html?view=upstream-errors' : '/analysis.html';
   return createControl(href, label);
 }
+function concurrencySettings() {
+  const box = panel('请求并发');
+  const form = el('form');
+  const control = field('max_concurrent_requests', '全局并发数', state.config.max_concurrent_requests, {
+    required: true, help: '0 表示不限。降低并发数不会中断正在处理的请求。'
+  });
+  const input = control.querySelector('input');
+  input.inputMode = 'numeric';
+  input.pattern = '[0-9]+';
+  const save = el('button', '保存并发设置', 'primary');
+  save.type = 'submit';
+  form.append(control, save);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    save.disabled = true;
+    try {
+      const result = await api('/concurrency', 'PUT', {max_concurrent_requests: input.value});
+      state.config.max_concurrent_requests = result.max_concurrent_requests;
+      input.value = result.max_concurrent_requests;
+      notice('并发设置已保存');
+    } catch (error) {
+      notice(error.message, true);
+    } finally {
+      save.disabled = false;
+    }
+  });
+  box.append(form);
+  return box;
+}
+
 function settingsPage(){
   const box=panel('自动清理'); const f=el('form'); const r=state.config.retention || {};
   const managedHint = '此项由 LuCI 或服务启动参数管理。';
@@ -1359,9 +1395,175 @@ function settingsPage(){
   );
   tools.append(logActions);
   const wrap = el('div');
-  wrap.append(box, usage, logs, tools);
+  wrap.append(concurrencySettings(), box, usage, logs, tools);
   return wrap;
 }
+function circuitHistoryTable(events) {
+  const date = value => value ? new Date(value).toLocaleString('zh-CN') : '—';
+  return table(['渠道', '熔断时间', '冷却结束', '触发原因', '请求数', '拦截数', '兜底模型及请求数'], (events || []).map(event => {
+    const routed = el('div', null, 'circuit-model-counts');
+    const counts = Object.entries(event.routed_models || {}).sort(([a], [b]) => a.localeCompare(b));
+    for (const [id, count] of counts) routed.append(el('div', `${id}：${num(count)}`));
+    return [event.channel || event.channel_id, date(event.opened_at), date(event.open_until), event.trigger,
+      num(event.requests), num(event.blocked), counts.length ? routed : '—'];
+  }));
+}
+
+function circuitBreakerPage({policy, history}) {
+  const settings = panel('熔断策略');
+  const form = el('form', null, 'circuit-policy');
+  const fields = el('div', null, 'circuit-fields');
+  fields.append(
+    field('failure_threshold', '连续失败阈值', policy.failure_threshold, {type:'number', min:1, required:true}),
+    field('cooldown_seconds', '冷却时间（秒）', policy.cooldown_seconds, {type:'number', min:1, required:true})
+  );
+  const fallbackHeading = el('h3', '兜底模型（按优先顺序）');
+  const description = el('p', '配置兜底模型即表示管理员明确授权：原路由通过密钥白名单校验后，熔断期间的后续请求可按顺序改用这些模型，无需单独校验兜底模型的密钥白名单。兜底模型必须启用且支持请求所需能力。已经失败的请求不会重试或重放。', 'muted');
+  const models = state.config.models;
+  const selected = [...(policy.fallback_models || [])];
+  const list = el('ol', null, 'circuit-fallback-list');
+  const empty = el('p', '未配置兜底模型', 'muted');
+  const choose = select([], '');
+  choose.setAttribute('aria-label', '选择要添加的兜底模型');
+  const addRow = el('div', null, 'circuit-add');
+  const add = button('添加', () => {
+    if (!choose.value) return;
+    selected.push(choose.value);
+    renderFallbacks();
+    (choose.disabled ? submit : choose).focus();
+  });
+  const submit = el('button', '保存策略', 'primary');
+  submit.type = 'submit';
+  const updateAdd = () => { add.disabled = !choose.value; };
+  choose.addEventListener('change', updateAdd);
+  addRow.append(choose, add);
+
+  let dragging = null;
+  let dropRow = null;
+  function clearDrag() {
+    dragging = null;
+    if (dropRow) dropRow.style.outline = '';
+    dropRow = null;
+  }
+
+  function renderFallbacks(focusIndex, actionIndex) {
+    list.replaceChildren(...selected.map((id, index) => {
+      const model = models.find(entry => entry.id === id);
+      const row = el('li');
+      const label = model?.enabled ? id : `${id}（${model ? '已停用' : '不存在'}）`;
+      const controls = [button('↑', () => move(index, -1)), button('↓', () => move(index, 1)), button('移除', () => {
+        selected.splice(index, 1);
+        renderFallbacks(Math.min(index, selected.length - 1), 2);
+      }, 'danger')];
+      controls[0].disabled = index === 0;
+      controls[1].disabled = index === selected.length - 1;
+      ['上移', '下移', '移除'].forEach((verb, i) => {
+        controls[i].title = verb;
+        controls[i].setAttribute('aria-label', `${verb} ${id}`);
+      });
+      const grip = el('span', '⠿');
+      row.draggable = true;
+      grip.title = '拖动调整优先级';
+      grip.style.cursor = 'grab';
+      grip.addEventListener('dragstart', event => {
+        dragging = index;
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('text/plain', id);
+      });
+      grip.addEventListener('dragend', clearDrag);
+      row.addEventListener('dragover', event => {
+        if (dragging === null || dragging === index) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'move';
+        if (dropRow !== row) {
+          if (dropRow) dropRow.style.outline = '';
+          dropRow = row;
+          row.style.outline = '2px solid currentColor';
+        }
+      });
+      row.addEventListener('drop', event => {
+        if (dragging === null || dragging === index) return;
+        event.preventDefault();
+        const from = dragging;
+        clearDrag();
+        selected.splice(index, 0, selected.splice(from, 1)[0]);
+        renderFallbacks();
+      });
+      const name = el('span');
+      name.append(grip, document.createTextNode('  ' + label));
+      row.append(name, actions(...controls));
+      return row;
+    }));
+    empty.hidden = selected.length !== 0;
+    const options = models.filter(model => model.enabled && !selected.includes(model.id));
+    const picker = select([['', options.length ? '选择启用的模型' : '没有可添加的模型'], ...options.map(model => [model.id, model.id])], '');
+    choose.replaceChildren(...Array.from(picker.options));
+    choose.value = '';
+    choose.disabled = !options.length;
+    updateAdd();
+    if (focusIndex !== undefined) {
+      const target = list.children[focusIndex]?.querySelectorAll('button')[actionIndex];
+      (target && !target.disabled ? target : list.children[focusIndex]?.querySelector('button:not(:disabled)') || (choose.disabled ? submit : choose)).focus();
+    }
+  }
+  function move(index, offset) {
+    const next = index + offset;
+    [selected[index], selected[next]] = [selected[next], selected[index]];
+    renderFallbacks(next, offset < 0 ? 0 : 1);
+  }
+
+  const historyPanel = panel('熔断历史');
+  const historyBody = el('div');
+  historyBody.id = 'circuit-history';
+  historyBody.append(circuitHistoryTable(history));
+  historyPanel.append(historyBody);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const generation = state.generation;
+    const payload = {
+      failure_threshold: form.elements.namedItem('failure_threshold').valueAsNumber,
+      cooldown_seconds: form.elements.namedItem('cooldown_seconds').valueAsNumber,
+      fallback_models: [...selected]
+    };
+    submit.disabled = true;
+    try {
+      await api('/circuit-breaker', 'PUT', payload);
+      if (generation !== state.generation) return;
+      notice('策略已保存');
+      await refreshCircuitHistory();
+    } catch (error) {
+      if (generation === state.generation) notice(error.message, true);
+    } finally {
+      submit.disabled = false;
+    }
+  });
+  renderFallbacks();
+  form.append(fields, fallbackHeading, description, empty, list, addRow, submit);
+  settings.append(form);
+  const view = el('div');
+  view.append(settings, historyPanel);
+  return view;
+}
+
+let circuitHistoryPending = false;
+async function refreshCircuitHistory() {
+  const historyBody = $('circuit-history');
+  if (!historyBody || circuitHistoryPending) return;
+  circuitHistoryPending = true;
+  try {
+    const {history} = await api('/circuit-breaker');
+    if (!historyBody.isConnected) return;
+    const next = circuitHistoryTable(history);
+    const scrollLeft = historyBody.firstElementChild.scrollLeft;
+    historyBody.replaceChildren(next);
+    next.scrollLeft = scrollLeft;
+  } catch (error) {
+    if (historyBody.isConnected) notice(error.message, true);
+  } finally {
+    circuitHistoryPending = false;
+  }
+}
+
 async function refreshData() {
   const page = state.page;
   const generation = state.generation;
@@ -1399,6 +1601,11 @@ async function navigate(page,{refreshLogFilters=false}={}){
     }
     const config=await api('/config'); if(generation!==state.generation)return;
     state.config={...config,channels:config.channels || [],models:config.models || [],keys:config.keys || []};
+    if (page === 'circuit-breaker') {
+      const data = await api('/circuit-breaker');
+      if (generation === state.generation) $('content').replaceChildren(circuitBreakerPage(data));
+      return;
+    }
     if (page === 'reasoning') {
       await Promise.all([state.reasoning.pending, state.reasoning.budgetPending]);
       if (generation !== state.generation) return;
@@ -1441,7 +1648,10 @@ $('nav').addEventListener('click', e => {
   if (isMenuOpen()) setMenuOpen(false, true);
   navigate(b.dataset.page);
 });
-$('refresh').addEventListener('click',() => navigate(state.page,{refreshLogFilters:true}));
+$('refresh').addEventListener('click',() => {
+  if (state.page === 'circuit-breaker' && $('circuit-history')) void refreshCircuitHistory();
+  else void navigate(state.page,{refreshLogFilters:true});
+});
 $('close-editor').addEventListener('click',()=>$('editor').close()); $('cancel-editor').addEventListener('click',()=>$('editor').close());
 $('editor').addEventListener('close',()=>{$('editor-fields').replaceChildren();$('editor-form').querySelector('button[type=submit]').hidden=false;saveEditor=null;});
 $('editor-form').addEventListener('submit',async e=>{e.preventDefault();if(!saveEditor)return;const b=e.currentTarget.querySelector('button[type=submit]');b.disabled=true;try{const result=await saveEditor();if(result?.cancelled)return;$('editor').close();await navigate(state.page);notice('操作成功');if(result?.secret)showSecret(result.secret);}catch(e){$('editor-error').textContent=e.message;}finally{b.disabled=false;}});

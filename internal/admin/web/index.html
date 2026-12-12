@@ -6,10 +6,10 @@
   <title>AI 网关管理</title>
   <meta name="theme-color" content="#132640">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">
-  <link rel="stylesheet" href="/style.css?v=reasoning-budget">
+  <link rel="stylesheet" href="/style.css?v=circuit-breaker">
   <link rel="stylesheet" href="/usage-shared.css?v=upstream-errors">
   <script src="/usage-shared.js?v=reasoning-budget" defer></script>
-  <script src="/app.js?v=gemini-xhigh" defer></script>
+  <script src="/app.js?v=circuit-breaker" defer></script>
 </head>
 <body>
   <section id="login" class="login-screen" aria-labelledby="login-title" hidden>
@@ -38,6 +38,7 @@
           <button type="button" data-page="dashboard" class="active">概览</button>
           <button type="button" data-page="channels">上游渠道</button>
           <button type="button" data-page="routes">模型路由</button>
+          <button type="button" data-page="circuit-breaker">渠道熔断</button>
           <button type="button" data-page="reasoning">思考等级映射</button>
           <button type="button" data-page="keys">下游密钥</button>
           <button type="button" data-page="usage">用量统计</button>

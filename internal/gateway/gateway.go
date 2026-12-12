@@ -41,21 +41,40 @@ type Record struct {
 type Handler struct {
 	store         *config.Store
 	record        func(Record) error
-	slots         chan struct{}
+	slotMu        sync.Mutex
+	inFlight      int
 	transportMu   sync.Mutex
 	transports    map[string]*http.Transport
 	usage         func(string) (int64, error)
 	quotaMu       sync.Mutex
 	quotaInFlight map[string]bool
 	signatures    *protocol.SignatureCache
+	circuits      circuitBook
 }
 
 func New(store *config.Store, record func(Record) error, usage ...func(string) (int64, error)) *Handler {
-	h := &Handler{store: store, record: record, slots: make(chan struct{}, 8), transports: make(map[string]*http.Transport), quotaInFlight: make(map[string]bool), signatures: protocol.NewSignatureCache(4096, 30*time.Minute)}
+	h := &Handler{store: store, record: record, transports: make(map[string]*http.Transport), quotaInFlight: make(map[string]bool), signatures: protocol.NewSignatureCache(4096, 30*time.Minute)}
 	if len(usage) > 0 {
 		h.usage = usage[0]
 	}
 	return h
+}
+
+func (h *Handler) acquireSlot() bool {
+	h.slotMu.Lock()
+	defer h.slotMu.Unlock()
+	limit := h.store.MaxConcurrentRequests()
+	if limit > 0 && h.inFlight >= limit {
+		return false
+	}
+	h.inFlight++
+	return true
+}
+
+func (h *Handler) releaseSlot() {
+	h.slotMu.Lock()
+	h.inFlight--
+	h.slotMu.Unlock()
 }
 
 func (h *Handler) acquireQuotaSlot(keyID string) bool {
@@ -89,7 +108,7 @@ func (h *Handler) client(proxy string) *http.Client {
 		t = &http.Transport{
 			DialContext:       (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 			ForceAttemptHTTP2: true, MaxIdleConns: 16, MaxIdleConnsPerHost: 4,
-			MaxConnsPerHost: 8, IdleConnTimeout: 45 * time.Second,
+			IdleConnTimeout:     45 * time.Second,
 			TLSHandshakeTimeout: 10 * time.Second, ResponseHeaderTimeout: 75 * time.Second,
 			MaxResponseHeaderBytes: 64 << 10,
 		}
@@ -286,13 +305,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	select {
-	case h.slots <- struct{}{}:
-		defer func() { <-h.slots }()
-	default:
+	if !h.acquireSlot() {
 		fail(429, "Too many concurrent gateway requests")
 		return
 	}
+	defer h.releaseSlot()
 	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequest))
 	if err != nil {
 		var maxErr *http.MaxBytesError
@@ -349,13 +366,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	var c config.Channel
-	for _, candidate := range snapshot.Channels {
-		if candidate.ID == route.ChannelID {
-			c = candidate
-			break
+	primary := route
+	c, _ := routeChannel(snapshot, route.ChannelID)
+	attempt, blocked := h.circuits.admit(c.ID, time.Now())
+	if blocked != nil {
+		var ok bool
+		route, c, attempt, ok = h.fallback(snapshot, primary, p, b, info.RequiredCapabilities, stream, key.Digest)
+		if !ok {
+			h.circuits.track(blocked, "")
+			channel = blocked.Channel
+			failAPI(&protocol.APIError{Status: http.StatusServiceUnavailable, Code: "circuit_open", Message: "Upstream circuit is open and no eligible fallback is available"})
+			return
 		}
+		h.circuits.track(blocked, route.ID)
+		w.Header().Set("X-AIGateway-Fallback-Model", route.ID)
 	}
+	var circuitSuccess bool
+	var circuitFailure string
+	defer func() {
+		h.circuits.finish(attempt, c, snapshot.CircuitBreaker, time.Now(), circuitSuccess, circuitFailure)
+	}()
 	channel = strings.TrimSpace(c.Name)
 	if channel == "" {
 		channel = route.ChannelID
@@ -385,6 +415,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		upstreamFailure = failure
 	}
 	rejectUpstream := func(stage, summary string, cause error, raw []byte, incomplete bool) {
+		switch stage {
+		case "transport", "content_type", "stream", "read_body", "response":
+			circuitFailure = summary
+		}
 		captureFailure(stage, summary, cause, raw, incomplete)
 		failUpstream(summary)
 	}
@@ -433,8 +467,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rejectUpstream("endpoint", "Invalid upstream endpoint", nil, nil, false)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Minute)
-	defer cancel()
+	lifetime, stopLifetime := context.WithTimeout(r.Context(), 6*time.Minute)
+	defer stopLifetime()
+	ctx, abort := context.WithCancelCause(lifetime)
+	defer abort(nil)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(b))
 	if err != nil {
 		rejectUpstream("request", "Invalid upstream request", nil, nil, false)
@@ -467,12 +503,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			req.Header.Set("x-goog-api-key", c.APIKey)
 		}
 	}
+	stopHeaders := watchdog(upstreamHeadersLimit, func() { abort(errUpstreamHeaders) })
 	resp, err = h.client(c.ProxyURL).Do(req)
+	stopHeaders()
 	if err != nil {
 		var timeout net.Error
 		switch {
 		case r.Context().Err() != nil:
 			status = 499
+		case errors.Is(context.Cause(ctx), errUpstreamHeaders):
+			rejectUpstream("transport", "Upstream timed out", context.Cause(ctx), nil, false)
 		case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()):
 			rejectUpstream("transport", "Upstream timed out", err, nil, false)
 		default:
@@ -483,7 +523,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 	upstreamStatus = resp.StatusCode
 	if upstreamStatus < 200 || upstreamStatus >= 300 {
-		raw, readErr := readDiagnosticBody(resp.Body, cancel)
+		if upstreamStatus >= 500 || upstreamStatus == 429 || upstreamStatus == 408 {
+			circuitFailure = upstreamHTTPMessage(upstreamStatus)
+		} else if upstreamStatus >= 400 {
+			circuitSuccess = true // HTTP client errors establish channel connectivity.
+		}
+		raw, readErr := readDiagnosticBody(resp.Body, func() { abort(nil) })
 		rejectUpstream("http_status", upstreamHTTPMessage(upstreamStatus), readErr, raw, readErr != nil)
 		return
 	}
@@ -493,11 +538,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if stream {
 		if !strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-			raw, readErr := readDiagnosticBody(resp.Body, cancel)
+			raw, readErr := readDiagnosticBody(resp.Body, func() { abort(nil) })
 			rejectUpstream("content_type", "Upstream did not return an event stream", readErr, raw, readErr != nil)
 			return
 		}
-		sse := &streamResponse{ResponseWriter: w, status: resp.StatusCode}
+		stopFirst := watchdog(upstreamFirstFrameLimit, func() { abort(errUpstreamFirstFrame) })
+		defer stopFirst()
+		sse := &streamResponse{ResponseWriter: w, status: resp.StatusCode, onStart: stopFirst}
 		responseOptions.ReturnStreamErrors = true
 		var failedFrame []byte
 		var incompleteFrame bool
@@ -505,19 +552,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			failedFrame = frame[:min(len(frame), maxUpstreamDiagnosticBody+1)]
 			incompleteFrame = incomplete
 		}
-		usage, err = protocol.ConvertStreamWithOptions(upstream, p, resp.Body, sse, model, responseOptions)
+		usage, err = protocol.ConvertStreamWithOptions(upstream, p, idleReader{resp.Body, abort}, sse, model, responseOptions)
+		if err != nil && context.Cause(ctx) != nil {
+			err = context.Cause(ctx)
+		}
 		known = usage.TotalTokens > 0 || usage.InputTokens > 0 || usage.OutputTokens > 0
 		if r.Context().Err() != nil || sse.writeFailed {
 			status = 499
 			return
 		}
 		if err == nil && sse.started {
+			circuitSuccess = true
 			status = resp.StatusCode
 			return
 		}
 		message := "Upstream event stream was interrupted or invalid"
 		var providerError *protocol.APIError
-		if errors.As(err, &providerError) && providerError.Code != "invalid_upstream_response" {
+		switch {
+		case errors.Is(context.Cause(ctx), errUpstreamFirstFrame):
+			message = "Upstream timed out before the first event"
+		case errors.Is(context.Cause(ctx), errUpstreamReadIdle):
+			message = "Upstream event stream stalled"
+		case errors.As(err, &providerError) && providerError.Code != "invalid_upstream_response":
 			message = "Upstream reported an error in the event stream"
 		}
 		if !sse.started {
@@ -525,6 +581,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		status = resp.StatusCode
+		circuitFailure = message
 		captureFailure("stream", message, err, failedFrame, incompleteFrame)
 		_, _ = sse.Write(protocol.FormatStreamError(p, &protocol.APIError{
 			Status: http.StatusBadGateway, Code: "upstream_error", Message: message,
@@ -532,11 +589,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = sse.Flush()
 		return
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
+	raw, err := io.ReadAll(io.LimitReader(idleReader{resp.Body, abort}, maxResponse+1))
 	if err != nil || len(raw) > maxResponse {
 		if r.Context().Err() != nil {
 			status = 499
 			return
+		}
+		if err != nil && context.Cause(ctx) != nil {
+			err = context.Cause(ctx)
 		}
 		rejectUpstream("read_body", "Upstream response exceeds the size limit or was interrupted", err, raw, true)
 		return
@@ -552,6 +612,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	usage = u
+	circuitSuccess = true
 	known = usage.TotalTokens > 0 || usage.InputTokens > 0 || usage.OutputTokens > 0 || hasUsage(upstream, raw)
 	w.Header().Set("Content-Type", "application/json")
 	status = resp.StatusCode
@@ -564,10 +625,14 @@ type streamResponse struct {
 	http.ResponseWriter
 	status               int
 	started, writeFailed bool
+	onStart              func()
 }
 
 func (s *streamResponse) Write(data []byte) (int, error) {
 	if !s.started {
+		if s.onStart != nil {
+			s.onStart()
+		}
 		s.started = true
 		s.Header().Set("Content-Type", "text/event-stream")
 		s.Header().Set("Cache-Control", "no-cache")

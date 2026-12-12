@@ -30,10 +30,10 @@ type DiscoveredModel struct {
 }
 
 type upstreamModel struct {
-	ID                        string   `json:"id"`
-	Name                      string   `json:"name"`
-	DisplayName               string   `json:"display_name"`
-	GeminiDisplayName         string   `json:"displayName"`
+	ID                string   `json:"id"`
+	Name              string   `json:"name"`
+	DisplayName       string   `json:"display_name"`
+	GeminiDisplayName string   `json:"displayName"`
 	GenerationMethods []string `json:"supportedGenerationMethods"`
 }
 
@@ -47,12 +47,10 @@ type upstreamModelPage struct {
 
 // ScanModels lists the models advertised by a saved channel using the gateway transport.
 func (h *Handler) ScanModels(ctx context.Context, channel config.Channel) ([]DiscoveredModel, error) {
-	select {
-	case h.slots <- struct{}{}:
-		defer func() { <-h.slots }()
-	default:
+	if !h.acquireSlot() {
 		return nil, ErrModelScanBusy
 	}
+	defer h.releaseSlot()
 
 	target, err := modelListURL(channel)
 	if err != nil {

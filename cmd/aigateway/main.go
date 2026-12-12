@@ -169,8 +169,13 @@ func serve(args []string) error {
 	if err = metrics.SetRetention(store.Snapshot().Retention); err != nil {
 		return err
 	}
-	api := &http.Server{Handler: gateway.New(store, metrics.record, ledger.LifetimeTokens), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 7 * time.Minute, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 32 << 10}
-	management := &http.Server{Handler: admin.New(store, *passwordFile, loc, metrics), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 32 << 10}
+	handler := gateway.New(store, metrics.record, ledger.LifetimeTokens)
+	circuitPath := filepath.Join(*dir, "circuit-history.json")
+	if err := handler.LoadCircuitHistory(circuitPath); err != nil {
+		log.Printf("load circuit history: %v", err)
+	}
+	api := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 7 * time.Minute, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 32 << 10}
+	management := &http.Server{Handler: admin.New(store, *passwordFile, loc, metrics, handler), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 32 << 10}
 	apiListener, err := net.Listen("tcp", *apiAddr)
 	if err != nil {
 		return fmt.Errorf("API listener: %w", err)
@@ -183,6 +188,24 @@ func serve(args []string) error {
 	defer adminListener.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	saveCircuits := func() {
+		if err := handler.SaveCircuitHistory(circuitPath); err != nil {
+			log.Printf("save circuit history: %v", err)
+		}
+	}
+	defer saveCircuits()
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				saveCircuits()
+			}
+		}
+	}()
 	go func() {
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
