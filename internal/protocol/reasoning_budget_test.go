@@ -206,7 +206,7 @@ func TestStrictBudgetValidationAndAnthropicMax(t *testing.T) {
 
 func TestAnthropicBudgetSourceValidation(t *testing.T) {
 	for _, fields := range []string{
-		`"thinking":true`, `"thinking":{}`, `"thinking":{"type":"enabled"}`, `"thinking":{"type":"enabled","budget_tokens":"1024"}`, `"thinking":{"type":"enabled","budget_tokens":1023}`, `"thinking":{"type":"enabled","budget_tokens":4096}`, `"thinking":{"type":"enabled","budget_tokens":1024},"output_config":{"effort":"high"}`, `"thinking":{"type":"adaptive","budget_tokens":1024}`,
+		`"thinking":true`, `"thinking":{}`, `"thinking":{"type":"enabled"}`, `"thinking":{"type":"enabled","budget_tokens":"1024"}`, `"thinking":{"type":"enabled","budget_tokens":1023}`, `"thinking":{"type":"enabled","budget_tokens":4096}`, `"thinking":{"type":"adaptive","budget_tokens":1024}`,
 	} {
 		t.Run(fields, func(t *testing.T) {
 			input := []byte(`{ "messages":[{"role":"user","content":"hi"}],"max_tokens":4096,` + fields + ` }`)
@@ -219,6 +219,57 @@ func TestAnthropicBudgetSourceValidation(t *testing.T) {
 				t.Errorf("same-protocol request = %s (%v)", body, err)
 			}
 		})
+	}
+}
+
+func TestAnthropicEffortWithOptionalBudgetToOpenAI(t *testing.T) {
+	for _, tc := range []struct{ thinking, want string }{
+		{`{"type":"adaptive"}`, "low"},
+		{`{"type":"enabled"}`, "low"},
+		{`{"type":"enabled","budget_tokens":0}`, "low"},
+		{`{"type":"enabled","budget_tokens":8192}`, "medium"},
+	} {
+		input := []byte(fmt.Sprintf(`{"messages":[{"role":"user","content":"hi"}],"max_tokens":32768,"thinking":%s,"output_config":{"effort":"low"}}`, tc.thinking))
+		for _, target := range []Protocol{OpenAIChat, OpenAIResponses} {
+			field := "reasoning_effort"
+			if target == OpenAIResponses {
+				field = "effort"
+			}
+			got, err := ConvertRequest(AnthropicMessages, target, input, RequestOptions{})
+			if err != nil || !strings.Contains(string(got), fmt.Sprintf(`%q:%q`, field, tc.want)) || strings.Contains(string(got), `"budget_tokens"`) {
+				t.Errorf("%s with %s = %s (%v)", target, tc.thinking, got, err)
+			}
+		}
+	}
+}
+
+func TestAnthropicThinkingHistoryToOpenAI(t *testing.T) {
+	input := []byte(`{"model":"m","max_tokens":4096,"thinking":{"type":"enabled"},"output_config":{"effort":"low"},"messages":[
+		{"role":"user","content":"first question"},
+		{"role":"assistant","content":[{"type":"thinking","thinking":"private thought","signature":"native-signature"},{"type":"redacted_thinking","data":"native-data"}]},
+		{"role":"assistant","content":[{"type":"thinking","thinking":"private thought"},{"type":"text","text":"visible reply"},{"type":"tool_use","id":"call_test","name":"lookup","input":{}}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_test","content":"tool result"},{"type":"text","text":"follow-up"}]}
+	]}`)
+	for _, target := range []Protocol{OpenAIChat, OpenAIResponses} {
+		t.Run(string(target), func(t *testing.T) {
+			got, err := ConvertRequest(AnthropicMessages, target, input, RequestOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, marker := range []string{"visible reply", "call_test", "tool result", "follow-up"} {
+				if !strings.Contains(string(got), marker) {
+					t.Errorf("missing %q in %s", marker, got)
+				}
+			}
+			for _, marker := range []string{"private thought", "native-signature", "native-data"} {
+				if strings.Contains(string(got), marker) {
+					t.Errorf("unexpected %q in %s", marker, got)
+				}
+			}
+		})
+	}
+	if got, err := ConvertRequest(AnthropicMessages, AnthropicMessages, input, RequestOptions{}); err != nil || string(got) != string(input) {
+		t.Errorf("native request changed: %s (%v)", got, err)
 	}
 }
 

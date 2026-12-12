@@ -57,7 +57,13 @@ func parseReasoning(p Protocol, root object) (reasoningConfig, error) {
 			case "disabled":
 				cfg.mode = "disabled"
 			case "enabled":
-				budget, ok := exactPositiveInt(thinking["budget_tokens"])
+				rawBudget := thinking["budget_tokens"]
+				budget, ok := exactPositiveInt(rawBudget)
+				effort := text(obj(root["output_config"])["effort"])
+				// Some clients send enabled with an effort and no usable budget.
+				if (rawBudget == nil || (ok && budget == 0)) && oneOf(effort, "minimal", "low", "medium", "high", "xhigh", "max") {
+					break
+				}
 				if !ok || budget == 0 {
 					return cfg, invalid("thinking.budget_tokens must be a positive integer")
 				}
@@ -88,10 +94,10 @@ func parseReasoning(p Protocol, root object) (reasoningConfig, error) {
 				if !oneOf(effort, "minimal", "low", "medium", "high", "xhigh", "max") {
 					return cfg, invalid("output_config.effort must be minimal, low, medium, high, xhigh, or max")
 				}
-				if cfg.budget > 0 {
-					return cfg, invalid("thinking budget and output effort cannot be combined")
+				// An explicit budget takes precedence when a client sends both forms.
+				if cfg.budget == 0 {
+					cfg.mode = effort
 				}
-				cfg.mode = effort
 			}
 		}
 	case Gemini:

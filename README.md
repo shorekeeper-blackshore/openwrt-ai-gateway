@@ -10,10 +10,16 @@ OpenWrt AI Gateway 是面向 OpenWrt 24.10 及兼容 `opkg` 系统的 AI API 网
 
 > **版本与开源说明：** 本项目自 **1.0.0** 版本起以 **GNU GPL v3.0 或更高版本**开源。详见仓库中的 `LICENSE`。
 
+### v1.1.5 更新
+
+- **思考预算与等级兼容**：Anthropic 客户端在 `thinking.type` 为 `enabled` 时，如果 `budget_tokens` 缺失、为 `null` 或为 `0`，改用 `output_config.effort` 确定等级，不再返回 HTTP 400。有效正整数预算仍然优先；预算与等级同时出现时按预算处理，不再报「不能同时使用」。目标为 OpenAI Chat 或 Responses 时照常转换为思考等级。
+- **跨协议历史思考块**：把 Anthropic `/v1/messages` 请求转换为 OpenAI Chat、Responses 等协议时，历史 assistant 消息里由上游签名、只对 Anthropic 有效的 `thinking` 与 `redacted_thinking` 块会被过滤。修复此前出现的 `cannot translate content type thinking between these protocols`。可见正文与工具调用、工具结果完整保留；过滤后变成空白的 assistant 轮次会被移除。同协议转发不做该过滤，Anthropic 到 Anthropic 的请求与原请求保持一致。
+- **兜底模型排序界面**：渠道熔断页的备选模型列表移除拖动排序，只保留右侧对齐的「上移」「下移」按钮，顺序即兜底选用顺序；「移除」按钮保留，首项禁用「上移」，末项禁用「下移」。模型名较长时可以换行，按钮文字保持单行。
+
 ### v1.1.4 更新
 
 - **渠道熔断**：侧边栏新增「渠道熔断」页。某渠道连续失败达到阈值（默认 `3` 次）后熔断该渠道，熔断时长可设（默认 `60` 秒）。冷却结束只放行一个探测请求，成功即恢复，失败则重新熔断。计数只统计上游故障：连接失败、等待超时、`5xx`、`429`、`408`、事件流中断或非法响应；下游自行取消和 `4xx` 请求不计入。
-- **备选模型兜底**：在熔断页底部选择模型后点「添加」逐条加入备选列表，可用拖动或「上移」「下移」调整优先级，顺序即选用顺序。主渠道熔断期间，后续请求按顺序选用第一个未熔断、已启用且支持该请求所需能力的备选模型；全部不可用时立即返回 `503`（错误码 `circuit_open`）。已经发出或已经失败的请求不会被重放，避免重复生成或重复计费。配置备选模型即视为管理员明确授权：熔断期间这些模型无需再通过下游密钥的模型白名单校验，因此请只为确实希望公开兜底的模型配置该列表。被兜底的请求会在响应头 `X-AIGateway-Fallback-Model` 标注实际使用的模型，并在请求日志的渠道列显示备选渠道。
+- **备选模型兜底**：在熔断页底部选择模型后点「添加」逐条加入备选列表，用「上移」「下移」调整优先级（v1.1.5 起不再支持拖动），顺序即选用顺序。主渠道熔断期间，后续请求按顺序选用第一个未熔断、已启用且支持该请求所需能力的备选模型；全部不可用时立即返回 `503`（错误码 `circuit_open`）。已经发出或已经失败的请求不会被重放，避免重复生成或重复计费。配置备选模型即视为管理员明确授权：熔断期间这些模型无需再通过下游密钥的模型白名单校验，因此请只为确实希望公开兜底的模型配置该列表。被兜底的请求会在响应头 `X-AIGateway-Fallback-Model` 标注实际使用的模型，并在请求日志的渠道列显示备选渠道。
 - **熔断记录**：记录熔断渠道、触发原因、熔断与冷却结束时间、熔断期间请求数、被拦截请求数，以及各备选模型实际接收的请求数。熔断历史写入 `/etc/aigateway/circuit-history.json`，重启后保留最近 128 条。
 - **上游阶段超时**：新增等待响应头 `90` 秒、等待首个 SSE 事件 `90` 秒、响应体空闲 `60` 秒三类超时。此前只覆盖响应头（`75` 秒）和整请求 `6` 分钟，上游卡在写请求体、连接排队或事件流静默时，重试会长时间挂起直到客户端放弃。
 - **全局并发可调**：设置页新增「全局并发数」，默认 `8`，填 `0` 表示不限，正整数不设上限。保存后对新请求立即生效，降低并发数不会中断进行中的请求。同时移除上游每主机固定 `8` 条连接的限制，改由全局并发数控制。
@@ -51,25 +57,26 @@ OpenWrt AI Gateway 是面向 OpenWrt 24.10 及兼容 `opkg` 系统的 AI API 网
 
 ### 下载与安装（OpenWrt IPK / opkg）
 
-1. 前往 [GitHub Releases](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.4) 下载与设备软件包架构匹配的 `luci-app-aigateway` IPK。若附件不可用，可按本文的源码构建步骤生成。
+1. 前往 [GitHub Releases](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.5) 下载与设备软件包架构匹配的 `luci-app-aigateway` IPK。若附件不可用，可按本文的源码构建步骤生成。
 2. 在 LuCI 的软件包页面上传安装，或通过 SSH 执行：
 
    ```sh
    # 示例文件名适用于 aarch64_cortex-a53，其他设备请替换为实际下载的文件名。
    opkg update
-   opkg install /tmp/luci-app-aigateway_1.1.4-1_aarch64_cortex-a53.ipk
+   opkg install /tmp/luci-app-aigateway_1.1.5-1_aarch64_cortex-a53.ipk
    ```
 
 3. 安装后进入 **服务 → AI Gateway**，设置管理密码、启用服务并保存应用。
 
 安装包包含 AI Gateway 服务和 LuCI 配置界面，适用于使用 `opkg`、LuCI 与 ucode 的 OpenWrt 发行版（例如 OpenWrt 24.10）。请按设备执行 `opkg print-architecture` 确认架构，不要仅根据 CPU 名称猜选。
 
-### 从 v1.1.3 升级到 v1.1.4
+### 从 v1.1.3 或 v1.1.4 升级到 v1.1.5
 
 1. 执行 `/etc/init.d/aigateway stop`，再备份 `/etc/config/aigateway` 与整个 `/etc/aigateway/`。后者包含渠道、密钥配置及 `usage.db` 用量数据库。将备份保存到受保护的位置。
 2. 用上述 `opkg install /tmp/…ipk` 命令直接安装匹配架构的新包。安装后检查 LuCI 设置并执行 `/etc/init.d/aigateway restart`。
 3. 用已有下游 Key 请求 `/v1/models`，确认模型列表正常，再检查控制台中的用量和日志。
-4. 熔断功能默认启用（连续 `3` 次失败、熔断 `60` 秒），渠道需要手动配置备选模型后才会在熔断期间兜底，否则请求会收到 `503 circuit_open`。升级后建议先在「渠道熔断」页确认阈值和备选列表。全局并发默认仍为 `8`，此前依赖上游每主机 8 条连接限制的场景请按需调整该值。熔断历史从升级后开始记录，保存在 `/etc/aigateway/circuit-history.json`。
+4. 从 v1.1.3 直接升级时，熔断功能默认启用（连续 `3` 次失败、熔断 `60` 秒），渠道需要手动配置备选模型后才会在熔断期间兜底，否则请求会收到 `503 circuit_open`。升级后建议先在「渠道熔断」页确认阈值和备选列表。全局并发默认仍为 `8`，此前依赖上游每主机 8 条连接限制的场景请按需调整该值。熔断历史保存在 `/etc/aigateway/circuit-history.json`，配置和熔断历史在升级中保留。
+5. v1.1.5 只改变请求解析和界面行为，无需迁移配置。升级后，此前因缺少 `budget_tokens` 或历史 `thinking` 块而返回 HTTP 400 的 Anthropic 请求应能直接通过；建议用该客户端的实际请求复测一次，并在「上游异常日志」中确认没有新的 `upstream_error`。
 
 ### 快速配置
 
@@ -132,7 +139,7 @@ OpenAI Responses 同样使用 Bearer Key。Anthropic 客户端可使用 `x-api-k
 
 ### 架构与已知验证状态
 
-v1.1.4 沿用 v1.1.0 起的四种 IPK 架构：`aarch64_cortex-a53`、`aarch64_cortex-a72`、`aarch64_generic`、`x86_64`。`aarch64_cortex-a53` 曾在真机上验证。v1.1.4 的四种 IPK 均已通过交叉构建和包校验，尚未重新进行真机安装测试。[v1.1.4 下载](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.4)。 若安装失败，请提供设备型号、`opkg print-architecture` 输出和安装日志。
+v1.1.5 沿用 v1.1.0 起的四种 IPK 架构：`aarch64_cortex-a53`、`aarch64_cortex-a72`、`aarch64_generic`、`x86_64`。v1.1.5 的四种 IPK 均已通过交叉构建和包校验；真机安装验证沿用 v1.1.x 的 `aarch64_cortex-a53` 结果，本次未针对 v1.1.5 重新在路由器上安装。[v1.1.5 下载](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.5)。 若安装失败，请提供设备型号、`opkg print-architecture` 输出和安装日志。
 
 ### 故障排查
 
@@ -149,8 +156,8 @@ v1.1.4 沿用 v1.1.0 起的四种 IPK 架构：`aarch64_cortex-a53`、`aarch64_c
 需要 Go 1.24 或更新版本及 Python 3。示例：
 
 ```sh
-python3 openwrt/build-ipk.py --arch aarch64_cortex-a53 --version 1.1.4-1
-python3 openwrt/build-ipk.py --arch x86_64 --version 1.1.4-1
+python3 openwrt/build-ipk.py --arch aarch64_cortex-a53 --version 1.1.5-1
+python3 openwrt/build-ipk.py --arch x86_64 --version 1.1.5-1
 
 go test -race ./...
 go vet ./...
@@ -170,10 +177,16 @@ OpenWrt AI Gateway is an AI API gateway for OpenWrt 24.10 and compatible `opkg` 
 
 > **Version and license:** Starting with version **1.0.0**, this project is released under the **GNU GPL, version 3 or later**. See `LICENSE` in the repository.
 
+### What's new in v1.1.5
+
+- **Reasoning budget and effort compatibility.** When an Anthropic client sends `thinking.type` as `enabled` but `budget_tokens` is missing, `null`, or `0`, the gateway now uses `output_config.effort` to pick the level instead of returning HTTP 400. A valid positive budget still takes precedence, and sending both a budget and an effort is no longer rejected. OpenAI Chat and Responses targets keep converting to a reasoning level as before.
+- **Historical thinking blocks across protocols.** When an Anthropic `/v1/messages` request is converted to OpenAI Chat, Responses, or another protocol, upstream-signed `thinking` and `redacted_thinking` blocks in historical assistant messages are filtered out. This fixes the `cannot translate content type thinking between these protocols` error. Visible text, tool calls, and tool results are preserved, and assistant turns left empty by the filter are dropped. Same-protocol forwarding skips the filter, so Anthropic-to-Anthropic requests match the original byte for byte.
+- **Fallback ordering UI.** The fallback model list on the channel circuit breaker page no longer supports drag-and-drop reordering. Use the right-aligned **Move up** and **Move down** buttons instead; the order is the fallback routing order. **Remove** is unchanged, **Move up** is disabled for the first entry, and **Move down** is disabled for the last. Long model names wrap while button labels stay on one line.
+
 ### What's new in v1.1.4
 
 - **Channel circuit breaker.** A new **Channel circuit breaker** page trips a channel after the configured number of consecutive failures (default `3`) and keeps it open for the configured cooldown (default `60` seconds). Once the cooldown ends, a single probe request is allowed: success closes the circuit, failure trips it again. Only upstream faults count: connection failures, response timeouts, `5xx`, `429`, `408`, broken or invalid event streams. Downstream cancellations and `4xx` responses do not count.
-- **Fallback models.** Pick a model at the bottom of the page and press **Add** to append it to an ordered fallback list; drag a row or use **Move up**/**Move down** to change the priority. While the primary channel is open, subsequent requests use the first fallback that is not tripped, is enabled, and supports the capabilities the request needs. When no fallback qualifies, the gateway fails fast with `503` (`circuit_open`). Requests already sent or already failed are never replayed, so generations and billing are not duplicated. Configuring a fallback model is explicit administrator authorization: during an outage these models are used without re-checking the downstream key's model allowlist, so only list models you are willing to expose as fallbacks. Routed requests are marked with the `X-AIGateway-Fallback-Model` response header and show the fallback channel in the request log.
+- **Fallback models.** Pick a model at the bottom of the page and press **Add** to append it to an ordered fallback list; use **Move up**/**Move down** to change the priority (drag-and-drop was removed in v1.1.5). While the primary channel is open, subsequent requests use the first fallback that is not tripped, is enabled, and supports the capabilities the request needs. When no fallback qualifies, the gateway fails fast with `503` (`circuit_open`). Requests already sent or already failed are never replayed, so generations and billing are not duplicated. Configuring a fallback model is explicit administrator authorization: during an outage these models are used without re-checking the downstream key's model allowlist, so only list models you are willing to expose as fallbacks. Routed requests are marked with the `X-AIGateway-Fallback-Model` response header and show the fallback channel in the request log.
 - **Circuit records.** Each event stores the channel, the trigger, the open and cooldown end times, the number of requests during the outage, the number blocked, and how many requests each fallback model actually served. History is written to `/etc/aigateway/circuit-history.json` and keeps the most recent 128 events across restarts.
 - **Upstream phase timeouts.** New deadlines cover `90` seconds waiting for response headers, `90` seconds waiting for the first SSE event, and `60` seconds of response body idleness. Previously only response headers (`75` seconds) and a whole-request `6` minute limit were enforced, so retries could hang for minutes when an upstream stalled while accepting the request body or after sending headers.
 - **Configurable global concurrency.** The settings page adds **Global concurrency** with a default of `8`; `0` means unlimited, and positive values have no artificial ceiling. Changes apply to new requests immediately, and lowering the value does not interrupt in-flight requests. The fixed per-host limit of `8` upstream connections is removed in favor of this setting.
@@ -211,25 +224,26 @@ OpenWrt AI Gateway is an AI API gateway for OpenWrt 24.10 and compatible `opkg` 
 
 ### Download and install (OpenWrt IPK / opkg)
 
-1. Download the `luci-app-aigateway` IPK for your device's OpenWrt package architecture from [GitHub Releases](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.4). If no asset matches, follow the build instructions below.
+1. Download the `luci-app-aigateway` IPK for your device's OpenWrt package architecture from [GitHub Releases](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.5). If no asset matches, follow the build instructions below.
 2. Upload and install it from LuCI's software page, or run over SSH:
 
    ```sh
    # Replace this example filename with the one you downloaded.
    opkg update
-   opkg install /tmp/luci-app-aigateway_1.1.4-1_aarch64_cortex-a53.ipk
+   opkg install /tmp/luci-app-aigateway_1.1.5-1_aarch64_cortex-a53.ipk
    ```
 
 3. Open **Services → AI Gateway**, set an administration password, enable the service, and save/apply.
 
 The package includes the gateway service and LuCI configuration interface. It is intended for OpenWrt distributions using `opkg`, LuCI, and ucode (for example, OpenWrt 24.10). Run `opkg print-architecture` on your router to identify the correct package; do not choose based on the CPU name alone.
 
-### Upgrade from v1.1.3 to v1.1.4
+### Upgrade from v1.1.3 or v1.1.4 to v1.1.5
 
 1. Run `/etc/init.d/aigateway stop` and back up `/etc/config/aigateway` and the entire `/etc/aigateway/` directory. The latter contains channel and key configuration and the `usage.db` database. Keep the backup in a protected location.
 2. Install the new IPK for your architecture with `opkg install` as shown above. Review the LuCI settings and run `/etc/init.d/aigateway restart`.
 3. Request `/v1/models` with an existing downstream key, then check usage and logs in the administration console.
-4. The circuit breaker is enabled by default (trip after `3` consecutive failures, `60` seconds open). Channels only fall back once you add fallback models on the circuit breaker page; otherwise requests receive `503 circuit_open`. Review the threshold and fallback list after upgrading. Global concurrency stays at `8`; if you previously relied on the removed per-host `8` upstream connection limit, adjust this value. Circuit history starts with this release and is stored in `/etc/aigateway/circuit-history.json`.
+4. When upgrading straight from v1.1.3, the circuit breaker is enabled by default (trip after `3` consecutive failures, `60` seconds open). Channels only fall back once you add fallback models on the circuit breaker page; otherwise requests receive `503 circuit_open`. Review the threshold and fallback list after upgrading. Global concurrency stays at `8`; if you previously relied on the removed per-host `8` upstream connection limit, adjust this value. Circuit history is stored in `/etc/aigateway/circuit-history.json`, and configuration and history are preserved across the upgrade.
+5. v1.1.5 only changes request parsing and interface behavior, so no configuration migration is needed. Anthropic requests that used to fail with HTTP 400 because of a missing `budget_tokens` or historical `thinking` blocks should now succeed; re-test with the client's real request and confirm no new `upstream_error` entries appear in the upstream failure log.
 
 ### Quick setup
 
@@ -292,7 +306,7 @@ New and rotated downstream keys use the `sk-` prefix; existing `aigw_` keys rema
 
 ### Architectures and test status
 
-v1.1.4 uses the same four IPK architectures as v1.1.0 onward: `aarch64_cortex-a53`, `aarch64_cortex-a72`, `aarch64_generic`, and `x86_64`. `aarch64_cortex-a53` has been tested on hardware. All four v1.1.4 packages passed cross-build and package validation; hardware installation is still pending for v1.1.4. [v1.1.4 downloads](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.4). If installation fails, provide your device model, the output of `opkg print-architecture`, and the installation log.
+v1.1.5 uses the same four IPK architectures as v1.1.0 onward: `aarch64_cortex-a53`, `aarch64_cortex-a72`, `aarch64_generic`, and `x86_64`. All four v1.1.5 packages passed cross-build and package validation. Hardware installation is carried over from the v1.1.x `aarch64_cortex-a53` results; v1.1.5 itself was not reinstalled on a router for this release. [v1.1.5 downloads](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.5). If installation fails, provide your device model, the output of `opkg print-architecture`, and the installation log.
 
 ### Troubleshooting
 
@@ -309,8 +323,8 @@ v1.1.4 uses the same four IPK architectures as v1.1.0 onward: `aarch64_cortex-a5
 Requires Go 1.24 or newer and Python 3. Example commands:
 
 ```sh
-python3 openwrt/build-ipk.py --arch aarch64_cortex-a53 --version 1.1.4-1
-python3 openwrt/build-ipk.py --arch x86_64 --version 1.1.4-1
+python3 openwrt/build-ipk.py --arch aarch64_cortex-a53 --version 1.1.5-1
+python3 openwrt/build-ipk.py --arch x86_64 --version 1.1.5-1
 
 go test -race ./...
 go vet ./...

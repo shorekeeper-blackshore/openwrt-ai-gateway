@@ -322,6 +322,26 @@ func parseRequest(p Protocol, root object) (request, error) {
 		if raw == nil {
 			return req, invalid("conversation item must be an object")
 		}
+		if p == AnthropicMessages && raw["role"] == "assistant" {
+			if content, ok := raw["content"].([]any); ok {
+				// Signed Anthropic thinking is provider-specific. Keep the visible
+				// conversation and tool calls when converting to another protocol.
+				filtered := make([]any, 0, len(content))
+				for _, block := range content {
+					switch text(obj(block)["type"]) {
+					case "thinking", "redacted_thinking":
+					default:
+						filtered = append(filtered, block)
+					}
+				}
+				if len(filtered) < len(content) {
+					if len(filtered) == 0 {
+						continue
+					}
+					raw = object{"role": "assistant", "content": filtered}
+				}
+			}
+		}
 		msg, err := parseMessage(p, raw)
 		if err != nil {
 			return req, err

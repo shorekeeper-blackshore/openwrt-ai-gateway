@@ -1438,14 +1438,6 @@ function circuitBreakerPage({policy, history}) {
   choose.addEventListener('change', updateAdd);
   addRow.append(choose, add);
 
-  let dragging = null;
-  let dropRow = null;
-  function clearDrag() {
-    dragging = null;
-    if (dropRow) dropRow.style.outline = '';
-    dropRow = null;
-  }
-
   function renderFallbacks(focusIndex, actionIndex) {
     list.replaceChildren(...selected.map((id, index) => {
       const model = models.find(entry => entry.id === id);
@@ -1461,37 +1453,9 @@ function circuitBreakerPage({policy, history}) {
         controls[i].title = verb;
         controls[i].setAttribute('aria-label', `${verb} ${id}`);
       });
-      const grip = el('span', '⠿');
-      row.draggable = true;
-      grip.title = '拖动调整优先级';
-      grip.style.cursor = 'grab';
-      grip.addEventListener('dragstart', event => {
-        dragging = index;
-        event.dataTransfer.effectAllowed = 'move';
-        event.dataTransfer.setData('text/plain', id);
-      });
-      grip.addEventListener('dragend', clearDrag);
-      row.addEventListener('dragover', event => {
-        if (dragging === null || dragging === index) return;
-        event.preventDefault();
-        event.dataTransfer.dropEffect = 'move';
-        if (dropRow !== row) {
-          if (dropRow) dropRow.style.outline = '';
-          dropRow = row;
-          row.style.outline = '2px solid currentColor';
-        }
-      });
-      row.addEventListener('drop', event => {
-        if (dragging === null || dragging === index) return;
-        event.preventDefault();
-        const from = dragging;
-        clearDrag();
-        selected.splice(index, 0, selected.splice(from, 1)[0]);
-        renderFallbacks();
-      });
-      const name = el('span');
-      name.append(grip, document.createTextNode('  ' + label));
-      row.append(name, actions(...controls));
+      const content = el('div', null, 'circuit-fallback-row');
+      content.append(el('span', label), actions(...controls));
+      row.append(content);
       return row;
     }));
     empty.hidden = selected.length !== 0;

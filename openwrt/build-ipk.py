@@ -120,7 +120,7 @@ def package(binary, version, arch, epoch):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", required=True, help="OpenWrt opkg architecture, for example aarch64_generic")
-    parser.add_argument("--version", default="1.1.4-1", help="package version (default: %(default)s)")
+    parser.add_argument("--version", default="1.1.5-1", help="package version (default: %(default)s)")
     parser.add_argument("--binary", type=Path, help="package an existing static ELF instead of running go build")
     parser.add_argument("--output-dir", type=Path, default=OPENWRT / "dist", help="IPK output directory")
     args = parser.parse_args()
