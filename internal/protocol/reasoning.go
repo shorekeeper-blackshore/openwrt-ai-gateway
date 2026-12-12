@@ -9,8 +9,9 @@ import (
 // reasoningConfig is the common, loss-aware representation of provider reasoning
 // controls. An absent mode is distinct from an explicit disabled mode.
 type reasoningConfig struct {
-	mode   string // named effort or disabled
-	budget int64  // explicit token budget; zero means unspecified
+	mode   string // named effort, disabled, or adaptive
+	budget int64  // explicit positive token budget
+	auto   bool   // explicit Gemini automatic budget
 }
 
 func parseReasoning(p Protocol, root object) (reasoningConfig, error) {
@@ -41,69 +42,94 @@ func parseReasoning(p Protocol, root object) (reasoningConfig, error) {
 			cfg.mode = "disabled"
 		}
 	case AnthropicMessages:
-		thinking := obj(root["thinking"])
-		switch text(thinking["type"]) {
-		case "", "adaptive":
-			if thinking != nil {
+		if v, present := root["thinking"]; present {
+			thinking := obj(v)
+			if thinking == nil {
+				return cfg, invalid("thinking must be an object")
+			}
+			mode := text(thinking["type"])
+			if _, hasBudget := thinking["budget_tokens"]; hasBudget && mode != "enabled" {
+				return cfg, invalid("thinking.budget_tokens requires thinking.type enabled")
+			}
+			switch mode {
+			case "adaptive":
 				cfg.mode = "high"
+			case "disabled":
+				cfg.mode = "disabled"
+			case "enabled":
+				budget, ok := exactPositiveInt(thinking["budget_tokens"])
+				if !ok || budget == 0 {
+					return cfg, invalid("thinking.budget_tokens must be a positive integer")
+				}
+				if budget < 1024 {
+					return cfg, invalid("thinking.budget_tokens must be at least 1024")
+				}
+				if v, present := root["max_tokens"]; present {
+					maximum, ok := exactPositiveInt(v)
+					if !ok || maximum == 0 {
+						return cfg, invalid("max_tokens must be a positive integer")
+					}
+					if budget >= maximum {
+						return cfg, invalid("thinking.budget_tokens must be less than max_tokens")
+					}
+				}
+				cfg.budget = budget
+			default:
+				return cfg, invalid("thinking.type must be enabled, adaptive, or disabled")
 			}
-		case "disabled":
-			cfg.mode = "disabled"
-		case "enabled":
-			budget, ok := exactPositiveInt(thinking["budget_tokens"])
-			if !ok {
-				return cfg, invalid("thinking.budget_tokens must be a positive integer")
-			}
-			cfg.budget = budget
-			if cfg.budget <= 0 {
-				return cfg, invalid("thinking.budget_tokens must be a positive integer")
-			}
-			if cfg.budget < 1024 {
-				return cfg, invalid("thinking.budget_tokens must be at least 1024")
-			}
-			if maximum := number(root["max_tokens"]); maximum > 0 && cfg.budget >= maximum {
-				return cfg, invalid("thinking.budget_tokens must be less than max_tokens")
-			}
-		default:
-			return cfg, invalid("thinking.type must be enabled or disabled")
 		}
-		if effort := text(obj(root["output_config"])["effort"]); effort != "" {
-			if !oneOf(effort, "low", "medium", "high", "xhigh", "max") {
-				return cfg, invalid("output_config.effort must be low, medium, high, xhigh, or max")
+		if v, present := root["output_config"]; present {
+			output := obj(v)
+			if output == nil {
+				return cfg, invalid("output_config must be an object")
 			}
-			if cfg.budget > 0 {
-				return cfg, invalid("thinking budget and output effort cannot be combined")
+			if v, present := output["effort"]; present {
+				effort := text(v)
+				if !oneOf(effort, "minimal", "low", "medium", "high", "xhigh", "max") {
+					return cfg, invalid("output_config.effort must be minimal, low, medium, high, xhigh, or max")
+				}
+				if cfg.budget > 0 {
+					return cfg, invalid("thinking budget and output effort cannot be combined")
+				}
+				cfg.mode = effort
 			}
-			cfg.mode = effort
 		}
 	case Gemini:
 		gen := obj(root["generationConfig"])
-		think := obj(gen["thinkingConfig"])
-		if think == nil {
+		v, present := gen["thinkingConfig"]
+		if !present {
 			return cfg, nil
+		}
+		think := obj(v)
+		if think == nil {
+			return cfg, invalid("thinkingConfig must be an object")
 		}
 		if v, present := think["includeThoughts"]; present {
 			if _, ok := v.(bool); !ok {
 				return cfg, invalid("thinkingConfig.includeThoughts must be a boolean")
 			}
 		}
-		if level := strings.ToLower(text(think["thinkingLevel"])); level != "" {
+		if v, present := think["thinkingLevel"]; present {
+			level := strings.ToLower(text(v))
 			if !oneOf(level, "minimal", "low", "medium", "high", "xhigh", "max") {
 				return cfg, invalid("invalid thinkingConfig.thinkingLevel")
 			}
 			cfg.mode = level
 		}
 		if v, present := think["thinkingBudget"]; present {
-			budget, ok := exactPositiveInt(v)
-			if !ok {
-				return cfg, invalid("thinkingConfig.thinkingBudget must be a non-negative integer")
+			budget, ok := exactInt(v)
+			if !ok || budget < -1 {
+				return cfg, invalid("thinkingConfig.thinkingBudget must be an integer greater than or equal to -1")
 			}
-			if budget == 0 {
+			if cfg.mode != "" {
+				return cfg, invalid("thinkingLevel and thinkingBudget cannot be combined")
+			}
+			switch budget {
+			case -1:
+				cfg.auto = true
+			case 0:
 				cfg.mode = "disabled"
-			} else {
-				if cfg.mode != "" {
-					return cfg, invalid("thinkingLevel and thinkingBudget cannot be combined")
-				}
+			default:
 				cfg.budget = budget
 			}
 		}
@@ -149,7 +175,7 @@ func reasoningLogValue(p Protocol, root object) string {
 			}
 			return strconv.FormatInt(n, 10) + " tokens"
 		}
-		if p == Gemini && number(budget) == -1 {
+		if n, ok := exactInt(budget); p == Gemini && ok && n == -1 {
 			return "auto"
 		}
 		return "unknown"
@@ -207,13 +233,21 @@ func encodeReasoning(p Protocol, cfg reasoningConfig, req request) (object, erro
 		}
 	case AnthropicMessages:
 		if cfg.budget > 0 {
-			max := number(req.max)
-			if max > 0 && cfg.budget >= max {
+			if cfg.budget < 1024 {
+				return nil, invalid("thinking budget must be at least 1024 for Anthropic")
+			}
+			maximum, ok := exactPositiveInt(req.max)
+			if !ok || maximum == 0 {
+				return nil, invalid("max_tokens must be a positive integer")
+			}
+			if cfg.budget >= maximum {
 				return nil, invalid("thinking budget must be less than max_tokens")
 			}
 			out["thinking"] = object{"type": "enabled", "budget_tokens": cfg.budget}
 		} else if cfg.mode == "disabled" {
 			out["thinking"] = object{"type": "disabled"}
+		} else if cfg.mode == "adaptive" {
+			out["thinking"] = object{"type": "adaptive"}
 		} else {
 			mode := cfg.mode
 			if mode != "" {
@@ -248,16 +282,19 @@ func oneOf(value string, choices ...string) bool {
 }
 
 func exactPositiveInt(value any) (int64, bool) {
+	n, ok := exactInt(value)
+	return n, ok && n >= 0
+}
+
+func exactInt(value any) (int64, bool) {
 	switch n := value.(type) {
 	case int:
-		return int64(n), n >= 0
+		return int64(n), true
 	case int64:
-		return n, n >= 0
-	case float64:
-		return int64(n), n >= 0 && float64(int64(n)) == n
+		return n, true
 	case json.Number:
 		parsed, err := n.Int64()
-		return parsed, err == nil && parsed >= 0
+		return parsed, err == nil
 	}
 	return 0, false
 }

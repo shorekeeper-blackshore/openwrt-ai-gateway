@@ -54,6 +54,9 @@ func TestConvertReasoningAllDirections(t *testing.T) {
 						}
 						return
 					}
+					if from == Gemini && effort == "max" {
+						effort = "xhigh"
+					}
 					var wantField string
 					switch to {
 					case OpenAIChat:

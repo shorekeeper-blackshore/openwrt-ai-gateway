@@ -25,6 +25,8 @@ func toLogRecord(row meter.LogEntry) admin.LogRecord {
 		KeyID: e.KeyID, KeyName: e.KeyName, Model: e.Model, Protocol: e.Protocol,
 		Channel: e.Channel, CachedInputTokens: e.CachedInputTokens,
 		DownstreamReasoning: e.DownstreamReasoning, UpstreamReasoning: e.UpstreamReasoning,
+		ReasoningBudget: e.ReasoningBudget, ReasoningRatio: e.ReasoningRatio,
+		ReasoningMapped: e.ReasoningMapped, ReasoningAuto: e.ReasoningAuto,
 		Status: e.Status, UpstreamStatus: e.UpstreamStatus,
 		InputTokens: e.InputTokens, OutputTokens: e.OutputTokens,
 		TotalTokens: e.TotalTokens, UsageKnown: e.UsageKnown, DurationMS: e.Duration.Milliseconds(),

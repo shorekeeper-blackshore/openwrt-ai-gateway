@@ -96,6 +96,10 @@ type LogRecord struct {
 	DurationMS          int64     `json:"duration_ms"`
 	Protocol            string    `json:"protocol"`
 	DownstreamReasoning string    `json:"downstream_reasoning,omitempty"`
+	ReasoningBudget     int64     `json:"reasoning_budget,omitempty"`
+	ReasoningRatio      *float64  `json:"reasoning_ratio,omitempty"`
+	ReasoningMapped     string    `json:"reasoning_mapped,omitempty"`
+	ReasoningAuto       bool      `json:"reasoning_auto,omitempty"`
 	UpstreamReasoning   string    `json:"upstream_reasoning,omitempty"`
 }
 type LogPage struct {
@@ -214,6 +218,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.deleteLogs(w, r)
 	case p == "/reasoning-mappings":
 		s.reasoningMappings(w, r)
+	case p == "/reasoning-budget":
+		s.reasoningBudget(w, r)
 	case r.URL.Path == "/api/admin/ip-access":
 		s.ipAccess(w, r)
 	case p == "/retention" && r.Method == "PUT":

@@ -50,12 +50,13 @@ type Key struct {
 }
 
 type Data struct {
-	Channels          []Channel                  `json:"channels"`
-	Models            []Model                    `json:"models"`
-	Keys              []Key                      `json:"keys"`
-	Retention         Retention                  `json:"retention"`
-	ReasoningMappings protocol.ReasoningMappings `json:"reasoning_mappings,omitempty"`
-	IPAccess          IPAccess                   `json:"ip_access"`
+	Channels          []Channel                       `json:"channels"`
+	Models            []Model                         `json:"models"`
+	Keys              []Key                           `json:"keys"`
+	Retention         Retention                       `json:"retention"`
+	ReasoningMappings protocol.ReasoningMappings      `json:"reasoning_mappings,omitempty"`
+	ReasoningBudget   *protocol.ReasoningBudgetPolicy `json:"reasoning_budget,omitempty"`
+	IPAccess          IPAccess                        `json:"ip_access"`
 }
 
 type Store struct {
@@ -99,6 +100,7 @@ func Open(dir string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.data.ReasoningMappings.MigrateLegacyGeminiMax()
 	if err := s.data.prepare(); err != nil {
 		return nil, err
 	}
@@ -107,6 +109,10 @@ func Open(dir string) (*Store, error) {
 
 func clone(d Data) Data {
 	d.ReasoningMappings = d.ReasoningMappings.Clone()
+	if d.ReasoningBudget != nil {
+		policy := d.ReasoningBudget.Clone()
+		d.ReasoningBudget = &policy
+	}
 	d.IPAccess = d.IPAccess.clone()
 	d.Channels = append([]Channel{}, d.Channels...)
 	d.Models = append([]Model{}, d.Models...)
@@ -202,6 +208,11 @@ func (d Data) validate() error {
 	if d.ReasoningMappings != nil {
 		if err := d.ReasoningMappings.Validate(); err != nil {
 			return err
+		}
+	}
+	if d.ReasoningBudget != nil {
+		if err := d.ReasoningBudget.Validate(); err != nil {
+			return fmt.Errorf("reasoning_budget: %w", err)
 		}
 	}
 	if len(d.Channels) > 64 || len(d.Models) > 256 || len(d.Keys) > 2048 {

@@ -116,6 +116,12 @@ form .editor-actions-top { margin:0 0 14px; }
 .reasoning-tabs { margin:2px 0 14px; }
 .reasoning-note { margin:7px 0; line-height:1.5; }
 .reasoning-tabs button { white-space:nowrap; }
+.reasoning-budget-options { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr)); gap:12px; }
+.reasoning-budget-section { margin:16px 0; }
+.reasoning-budget-section h3 { font-size:15px; }
+.reasoning-budget-section .toolbar { margin-bottom:8px; }
+.reasoning-budget-section input,.reasoning-budget-section select { min-width:90px; }
+.reasoning-budget-status { margin-top:12px; }
 @media(max-width:980px) {
   .shell { grid-template-columns:190px minmax(0,1fr); }
   main { padding:24px; }

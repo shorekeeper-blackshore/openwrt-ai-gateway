@@ -34,7 +34,24 @@ func InspectRequest(p Protocol, body []byte) (RequestInfo, error) {
 	if err != nil {
 		return RequestInfo{}, invalid("invalid JSON request: " + err.Error())
 	}
-	return inspect(p, root)
+	info, err := inspect(p, root)
+	if err == nil && (p == Gemini || p == AnthropicMessages) {
+		if reasoning, reasoningErr := parseReasoning(p, root); reasoningErr == nil {
+			if reasoning.auto {
+				info.ReasoningBudget = ReasoningBudgetDiagnostic{Budget: -1, Auto: true}
+			} else if reasoning.budget > 0 {
+				maximum := root["max_tokens"]
+				if p == Gemini {
+					maximum = obj(root["generationConfig"])["maxOutputTokens"]
+				}
+				maxTokens, _ := exactPositiveInt(maximum)
+				info.ReasoningBudget = ReasoningBudgetDiagnostic{
+					Budget: reasoning.budget, Ratio: reasoningBudgetRatio(reasoning.budget, maxTokens),
+				}
+			}
+		}
+	}
+	return info, err
 }
 
 func inspect(p Protocol, root object) (RequestInfo, error) {
@@ -180,7 +197,10 @@ func ConvertRequest(from, to Protocol, body []byte, opts RequestOptions) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	reasoning.mode = opts.ReasoningMappings.resolve(from, to, reasoning.mode)
+	reasoning, diagnostic, err := translateReasoning(from, to, reasoning, req.max, opts)
+	if err != nil {
+		return nil, err
+	}
 	req.reasoning = reasoning
 	if to == Gemini && opts.GeminiSignature != nil {
 		for i := range req.messages {
@@ -198,7 +218,11 @@ func ConvertRequest(from, to Protocol, body []byte, opts RequestOptions) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(out)
+	converted, err := json.Marshal(out)
+	if err == nil && diagnostic != nil && opts.OnReasoningMapped != nil {
+		opts.OnReasoningMapped(*diagnostic)
+	}
+	return converted, err
 }
 
 func checkCrossRequest(from, to Protocol, root object) error {

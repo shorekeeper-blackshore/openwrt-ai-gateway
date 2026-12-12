@@ -10,7 +10,7 @@ const pages = {
   dashboard: ['概览', '查看网关配置与今日请求用量'],
   channels: ['上游渠道', '维护上游服务连接及认证信息'],
   routes: ['模型路由', '管理公开模型与上游模型映射'],
-  reasoning: ['思考等级映射', '按来源协议配置跨协议思考等级转换'],
+  reasoning: ['思考等级映射', '配置跨协议思考等级映射和思考预算转换'],
   keys: ['下游密钥', '管理客户端访问权限与模型白名单'],
   usage: ['用量统计', '按下游密钥和模型查看请求、Token 和缓存用量'],
   logs: ['请求日志', '查询请求记录'],
@@ -23,7 +23,7 @@ const initialLogView = () => ({key:'', model:'', channel:'', stage:'', upstreamS
   cursors:[''], models:[], channels:[], stages:[], upstreamStatuses:[]});
 const state = { page:sessionStorage.getItem('admin-page') || 'dashboard', config:null, generation:0, period:'today', from:'', to:'',
   logs:initialLogView(), 'upstream-errors':initialLogView(),
-  routes:{ query:'', page:1, size:20 }, reasoning:{ source:'', drafts:new Map(), pending:null },
+  routes:{ query:'', page:1, size:20 }, reasoning:{ source:'', drafts:new Map(), pending:null, budgetPending:null },
   expandedUsage:{ key:new Set(), model:new Set() } };
 if (!Object.hasOwn(pages,state.page)) state.page='dashboard';
 const refreshPages = new Set(['dashboard','usage','logs']);
@@ -66,7 +66,7 @@ function showLogin() {
   state.generation++;
   state.config = null;
   state.routes = { query:'', page:1, size:20 };
-  state.reasoning = { source:'', drafts:new Map(), pending:null };
+  state.reasoning = { source:'', drafts:new Map(), pending:null, budgetPending:null };
   state.logs = initialLogView();
   state['upstream-errors'] = initialLogView();
   hideBubble();
@@ -710,11 +710,14 @@ function reasoningPage(data) {
   function render() {
     const source=data.protocols.find(p=>p.id===view.source); if(!source)return;
     const targets=data.protocols.filter(p=>p.id!==source.id);
-    const rows=(source.source_levels||[]).map(level=>[effortLabel(level,source.id),...targets.map(target=>{
-      const supported=target.target_levels||[]; const value=currentValue(source.id,target.id,level);
+    const supportsLevel = (level, targetId) => level !== 'max' || (source.id !== 'gemini' && targetId !== 'gemini');
+    const sourceLevels = (source.source_levels || []).filter(level => supportsLevel(level));
+    const rows=sourceLevels.map(level=>[effortLabel(level,source.id),...targets.map(target=>{
+      const supported = (target.target_levels || []).filter(level => supportsLevel(level, target.id));
+      const value=currentValue(source.id,target.id,level);
       const sel=el('select'); sel.setAttribute('aria-label',`${reasoningProtocols[source.id]||source.id} ${effortLabel(level,source.id)} → ${reasoningProtocols[target.id]||target.id}`);
       const def=data.defaults?.[source.id]?.[target.id]?.[level];
-      const fallback=def == null ? '不支持' : effortLabel(def,target.id);
+      const fallback = def == null ? '不支持' : effortLabel(supportsLevel(def, target.id) ? def : 'xhigh', target.id);
       const placeholder=el('option',`默认（${fallback}）`); placeholder.value=''; sel.append(placeholder);
       supported.forEach(option=>{const o=el('option',effortLabel(option,target.id));o.value=option;sel.append(o);});
       sel.value=value || '';
@@ -734,7 +737,7 @@ function reasoningPage(data) {
   function setBusy(value){busy=value;render();}
   async function saveChanges(){
     if(busy||!view.drafts.size)return;
-    const generation=state.generation, root=$('content'); setBusy(true);
+    setBusy(true);
     try {
       const overrides=JSON.parse(JSON.stringify(data.overrides||{}));
       for(const [key,val] of view.drafts){const [from,to,level]=key.split('\\u0000');
@@ -760,7 +763,7 @@ function reasoningPage(data) {
     const pending = api('/reasoning-mappings', method, payload).then(result => {
       view.drafts.clear();
       if (generation === state.generation && box.isConnected) {
-        $('content').replaceChildren(reasoningPage(result));
+        box.replaceWith(reasoningPage(result));
         notice(message);
       }
     }).catch(error => {
@@ -771,6 +774,144 @@ function reasoningPage(data) {
       await pending;
     } finally {
       view.pending = null;
+    }
+  }
+}
+function reasoningBudgetPanel(data) {
+  const box = panel('数字预算换算');
+  const policy = data.policy;
+  const view = state.reasoning;
+  const levels = data.levels;
+  const levelOptions = levels.map(level => [level,level]);
+  const form = el('form');
+  const options = el('div',null,'reasoning-budget-options');
+  const on = field('budget-enabled','启用预算转换',policy.enabled,{type:'checkbox'});
+  const base = field('budget-ratio-min-base','比例提升的最低基础等级',policy.ratio_min_base,{options:levelOptions});
+  const autoMode = levels.includes(policy.auto_policy) ? 'fixed' : policy.auto_policy;
+  const auto = field('budget-auto-policy','自动预算（-1）',autoMode,{
+    options:[['native','交由目标模型处理（native）'],['fixed','映射为固定等级'],['reject','拒绝请求（reject）']]
+  });
+  const fixed = field('budget-fixed-level','固定等级',autoMode === 'fixed' ? policy.auto_policy : 'medium',{options:levelOptions});
+  const autoInput = auto.querySelector('select');
+  const syncAuto = () => { fixed.hidden = autoInput.value !== 'fixed'; };
+  autoInput.addEventListener('change',syncAuto);
+  syncAuto();
+  options.append(on,base,auto,fixed);
+
+  const bands = makeRows({
+    title:'Token 预算分档', headers:['Token 上限（含）','基础等级'], addLabel:'添加预算档位',
+    description:'各档上限必须严格递增。最后一档填 0，表示无上限。',
+    entries:policy.bands.map(({max_tokens,level}) => [max_tokens,level]),
+    newEntry:['',''], insertBeforeLast:true, numberFirst:true
+  });
+  const floors = makeRows({
+    title:'预算比例下限', headers:['思考等级','最低比例（0 < 比例 < 1）'], addLabel:'添加比例下限',
+    description:'预算占最大输出 Token 的比例达到阈值时，可从基础等级向上提升。比例须严格递增。',
+    entries:(policy.ratio_floors || []).map(({level,ratio}) => [level,ratio]),
+    newEntry:['',''], numberFirst:false
+  });
+
+  const submit = el('button','保存预算策略','primary');
+  submit.type = 'submit';
+  const reset = button('恢复默认预算策略',() => {
+    if (confirm('确定恢复默认思考预算策略？')) return update({reset:true},'已恢复默认思考预算策略');
+  },'danger');
+  const status = el('p',null,'muted reasoning-budget-status');
+  status.role = 'status';
+  setStatus(data.overridden ? '当前使用自定义预算策略。' : '当前使用默认预算策略。');
+  box.append(el('p','正数预算仅在目标为 OpenAI Chat 或 Responses 时换算。Gemini 最高为 xhigh。具体模型支持的等级由上游决定。动态预算策略用于跨协议请求。', 'muted reasoning-note'),form);
+  form.append(options,bands.section,floors.section,actions(submit,reset),status);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const bandValues = bands.values();
+    const floorValues = floors.values();
+    if (bandValues.some(([limit]) => !Number.isSafeInteger(limit))) {
+      setStatus('Token 上限超出可编辑的整数范围。',true);
+      return;
+    }
+    update({policy:{
+      enabled:on.querySelector('input').checked,
+      bands:bandValues.map(([max_tokens,level]) => ({max_tokens,level})),
+      ratio_floors:floorValues.map(([level,ratio]) => ({ratio,level})),
+      ratio_min_base:base.querySelector('select').value,
+      auto_policy:autoInput.value === 'fixed' ? fixed.querySelector('select').value : autoInput.value
+    }},'思考预算策略已保存');
+  });
+  return box;
+
+  function setStatus(text,error=false) {
+    status.textContent = text;
+    status.classList.toggle('error',error);
+    status.classList.toggle('muted',!error);
+  }
+
+  async function update(payload,message) {
+    if (view.budgetPending) return;
+    const controls = [...form.elements].filter(input => !input.disabled);
+    controls.forEach(input => { input.disabled = true; });
+    setStatus('正在保存…');
+    const pending = api('/reasoning-budget','PUT',payload).then(result => {
+      if (box.isConnected) {
+        const next = reasoningBudgetPanel(result);
+        box.replaceWith(next);
+        next.querySelector('.reasoning-budget-status').textContent = message;
+        next.querySelector('button[type=submit]').focus();
+      }
+    }).catch(error => {
+      if (box.isConnected) setStatus(error.message,true);
+    });
+    view.budgetPending = pending;
+    try {
+      await pending;
+    } finally {
+      view.budgetPending = null;
+      controls.forEach(input => { input.disabled = false; });
+    }
+  }
+
+  function makeRows({title,headers,addLabel,description,entries,newEntry,insertBeforeLast=false,numberFirst}) {
+    const section = el('section',null,'reasoning-budget-section');
+    const toolbar = el('div',null,'toolbar');
+    const area = el('div');
+    const rows = entries.map(createRow);
+    const add = button(addLabel,() => {
+      const row = createRow(newEntry);
+      const index = insertBeforeLast && rows.at(-1)?.number.value === '0' ? rows.length-1 : rows.length;
+      rows.splice(index,0,row);
+      render();
+      row.inputs[0].focus();
+    });
+    toolbar.append(el('h3',title),add);
+    section.append(toolbar,el('p',description,'muted reasoning-note'),area);
+    render();
+    return {section,values:() => rows.map(({inputs}) => inputs.map(input => input.type === 'number' ? input.valueAsNumber : input.value))};
+
+    function createRow(entry) {
+      const number = el('input');
+      number.type = 'number';
+      number.min = '0';
+      number.step = numberFirst ? '1' : 'any';
+      if (!numberFirst) number.max = '1';
+      number.required = true;
+      number.value = entry[numberFirst ? 0 : 1];
+      const level = select([['','请选择'],...levelOptions],entry[numberFirst ? 1 : 0]);
+      level.required = true;
+      const inputs = numberFirst ? [number,level] : [level,number];
+      const row = {inputs,number};
+      row.remove = button('删除',() => {
+        const index = rows.indexOf(row);
+        rows.splice(index,1);
+        render();
+        (rows[index]?.remove || rows.at(-1)?.remove || add).focus();
+      },'danger');
+      return row;
+    }
+    function render() {
+      area.replaceChildren(table([...headers,'操作'],rows.map(({inputs,remove},index) => {
+        inputs.forEach((input,column) => input.setAttribute('aria-label',`${title}第 ${index+1} 行 ${headers[column]}`));
+        remove.setAttribute('aria-label',`删除${title}第 ${index+1} 行`);
+        return [...inputs,remove];
+      })));
     }
   }
 }
@@ -868,12 +1009,7 @@ async function logsPage(page, includeFilters=false) {
   }
 
   const choices = values => values.map(value => [value,value]);
-  let actions;
-  if (!exceptions) {
-    actions = el('div', null, 'actions');
-    actions.append(logExportControl(page, '导出日志'), logAnalysisControl());
-  }
-  const box = panel(pages[page][0], actions);
+  const box = panel(pages[page][0]);
   box.append(logFilters({
     ...view,
     keys:(state.config?.keys || []).map(k => [k.id,k.name || k.id]),
@@ -1264,10 +1400,10 @@ async function navigate(page,{refreshLogFilters=false}={}){
     const config=await api('/config'); if(generation!==state.generation)return;
     state.config={...config,channels:config.channels || [],models:config.models || [],keys:config.keys || []};
     if (page === 'reasoning') {
-      await state.reasoning.pending;
+      await Promise.all([state.reasoning.pending, state.reasoning.budgetPending]);
       if (generation !== state.generation) return;
-      const data = await api('/reasoning-mappings');
-      if (generation === state.generation) $('content').replaceChildren(reasoningPage(data));
+      const [mappings, budget] = await Promise.all([api('/reasoning-mappings'), api('/reasoning-budget')]);
+      if (generation === state.generation) $('content').replaceChildren(reasoningPage(mappings), reasoningBudgetPanel(budget));
       return;
     }
     const node=await (page==='dashboard'?dashboard():page==='usage'?usagePage():isLogPage?logsPage(page,includeLogFilters):page==='settings'?settingsPage():listPage(page));

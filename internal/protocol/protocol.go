@@ -38,6 +38,7 @@ type RequestInfo struct {
 	Stream               bool
 	RequiredCapabilities []string
 	Reasoning            string
+	ReasoningBudget      ReasoningBudgetDiagnostic
 }
 
 type RequestOptions struct {
@@ -45,6 +46,9 @@ type RequestOptions struct {
 	Stream            *bool
 	GeminiSignature   func(callID string) string
 	ReasoningMappings ReasoningMappings
+	// ReasoningBudget defaults to the built-in policy when nil.
+	ReasoningBudget   *ReasoningBudgetPolicy
+	OnReasoningMapped func(ReasoningBudgetDiagnostic)
 }
 
 // ResponseOptions configures observation of the original provider payload and

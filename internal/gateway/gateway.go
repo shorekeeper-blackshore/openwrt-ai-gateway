@@ -28,6 +28,7 @@ type Record struct {
 	Channel                                string
 	CachedInputTokens                      *int64
 	DownstreamReasoning, UpstreamReasoning string
+	ReasoningBudget                        protocol.ReasoningBudgetDiagnostic
 	Status                                 int
 	Input, Output, Total                   int64
 	Known                                  bool
@@ -179,11 +180,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if list {
 		w.Header().Set("Cache-Control", "private, no-store")
 	}
-	fail := func(code int, message string) {
-		status = code
+	failAPI := func(apiErr *protocol.APIError) {
+		status = apiErr.Status
 		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(code)
-		_, _ = w.Write(protocol.FormatError(p, &protocol.APIError{Status: code, Message: message}))
+		w.WriteHeader(status)
+		_, _ = w.Write(protocol.FormatError(p, apiErr))
+	}
+	fail := func(code int, message string) {
+		failAPI(&protocol.APIError{Status: code, Message: message})
 	}
 	if !ok {
 		fail(404, "API endpoint not found")
@@ -236,6 +240,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	quotaSlot := false
 	var usage protocol.Usage
 	var downstreamReasoning, upstreamReasoning, channel string
+	var reasoningBudget protocol.ReasoningBudgetDiagnostic
 	known := false
 	var upstreamStatus int
 	var upstreamFailure *UpstreamFailure
@@ -258,7 +263,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Time: start, IP: ip, KeyID: key.ID, KeyName: key.Name, Model: model, Protocol: string(p),
 			Channel: channel, CachedInputTokens: usage.ReportedCachedInput(),
 			DownstreamReasoning: downstreamReasoning, UpstreamReasoning: upstreamReasoning,
-			Status: status, Input: usage.InputTokens, Output: usage.OutputTokens, Total: usage.TotalTokens,
+			ReasoningBudget: reasoningBudget,
+			Status:          status, Input: usage.InputTokens, Output: usage.OutputTokens, Total: usage.TotalTokens,
 			Known: known, Duration: time.Since(start), UpstreamStatus: upstreamStatus, RequestID: id, UpstreamFailure: upstreamFailure,
 		}); err != nil {
 			log.Printf("request meter: %v", err)
@@ -303,6 +309,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	downstreamReasoning = info.Reasoning
+	reasoningBudget = info.ReasoningBudget
 	if p != protocol.Gemini {
 		model, stream = info.Model, info.Stream
 	}
@@ -406,9 +413,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Model: route.UpstreamModel, Stream: &stream,
 		GeminiSignature:   func(id string) string { return h.signatures.Get(scope, id) },
 		ReasoningMappings: snapshot.ReasoningMappings,
+		ReasoningBudget:   snapshot.ReasoningBudget,
+		OnReasoningMapped: func(diag protocol.ReasoningBudgetDiagnostic) { reasoningBudget = diag },
 	})
 	if err != nil {
-		fail(400, err.Error())
+		var apiErr *protocol.APIError
+		if errors.As(err, &apiErr) {
+			failAPI(apiErr)
+		} else {
+			fail(400, err.Error())
+		}
 		return
 	}
 	if stream && upstream == protocol.OpenAIChat && strings.Contains(c.BaseURL, "api.openai.com") {

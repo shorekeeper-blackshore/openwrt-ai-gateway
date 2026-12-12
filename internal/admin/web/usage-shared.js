@@ -64,12 +64,20 @@
     responses:'OpenAI Responses', anthropic_messages:'Anthropic Messages', anthropic:'Anthropic', gemini:'Gemini'
   };
   const reasoning = value => value === 'unspecified' ? '未指定' : value === 'unknown' ? '未知' : value || '—';
+  const reasoningDiagnostics = row => {
+    if (!row.reasoning_auto && row.reasoning_budget == null) return reasoning(row.downstream_reasoning);
+    const budget = row.reasoning_auto ? '动态预算 (-1)' : `${grouped(row.reasoning_budget)} tokens`;
+    const ratio = Number.isFinite(row.reasoning_ratio) ? `（占输出 ${groupedPercent.format(row.reasoning_ratio)}）` : '';
+    const mapping = row.reasoning_mapped ? ` → ${row.reasoning_mapped}` : '';
+    return budget + ratio + mapping;
+  };
+  const groupedPercent = new Intl.NumberFormat('zh-CN', {style: 'percent', maximumFractionDigits: 2});
   const logHeadings = Object.freeze(['时间', '请求 ID', 'IP', '密钥', '模型', '上游渠道', '协议', '下游思考等级', '上游返回思考等级', '状态', '输入 Token', '缓存命中', '输出 Token', '合计 Token', '耗时(ms)', '上游 HTTP 状态']);
   function logCells(row) {
     const usage = value => row.usage_known ? token(value ?? 0) : '未知';
     const protocol = Object.hasOwn(protocols, row.protocol) ? protocols[row.protocol] : row.protocol;
     return [row.time, row.request_id || '—', row.ip, row.key_name || row.key_id, row.model || '—', row.channel || '—',
-      protocol || '—', reasoning(row.downstream_reasoning), row.upstream_reasoning || '未报告', row.status,
+      protocol || '—', reasoningDiagnostics(row), row.upstream_reasoning || '未报告', row.status,
       usage(row.input_tokens), row.usage_known ? token(row.cached_input_tokens) : '未知',
       usage(row.output_tokens), usage(row.total_tokens), grouped(row.duration_ms), row.upstream_status || '—'];
   }

@@ -10,6 +10,15 @@ OpenWrt AI Gateway 是面向 OpenWrt 24.10 及兼容 `opkg` 系统的 AI API 网
 
 > **版本与开源说明：** 本项目自 **1.0.0** 版本起以 **GNU GPL v3.0 或更高版本**开源。详见仓库中的 `LICENSE`。
 
+### v1.1.3 更新
+
+- **数字预算换算**：在 **思考等级映射 → 数字预算换算** 可自定义 token 分段和预算占输出上限的比例门槛，并选择比例从哪个基准等级开始生效。目标为 OpenAI Chat 或 Responses 时，数字预算先归成源协议自己的思考等级，再查思考等级映射表得到目标等级，因此已有的自定义映射继续生效。Anthropic 和 Gemini 作为目标时仍保留精确预算。
+- **默认规则**：默认按 `1024 / 2048 / 8192 / 16384 / 32768` 的含上限分段选择 `minimal / low / medium / high / xhigh`，更大的预算归为 `max`。基准档至少为 `medium` 且源请求指定了正数输出上限时，占比达到 `10% / 25% / 50% / 75% / 90%` 会分别把等级抬到 `low / medium / high / xhigh / max`。比例只升不降。Anthropic 源预算最低归为 `low`。
+- **Gemini 动态预算**：`thinkingBudget:-1` 默认按 `native` 处理，OpenAI 请求省略思考等级，Anthropic 请求发送 `adaptive`，Gemini 请求保留 `-1`。也可改为固定等级或拒绝跨协议的自动预算。目标为 Gemini 时等级最高为 `xhigh`。
+- **Gemini 不再出现 `max`**：思考等级映射页的 Gemini 来源行和目标选项最高只到 `xhigh`。旧配置中 Gemini 来源的 `max` 规则会迁移到 `xhigh`，已有 `xhigh` 规则优先。
+- **请求明细**：记录原始预算、预算占最大输出比例和换算后的档位，NDJSON 导出同步带上这些字段。关闭换算开关可恢复数字预算转 OpenAI 时返回 HTTP 400 的行为。
+- **界面调整**：请求日志页移除导出与离线分析入口，两类日志的导出和离线分析统一在 **设置 → 日志导出与分析**。
+
 ### v1.1.2 更新
 
 - **上游异常独立记录**：请求日志只保留请求本身的结果和实际上游 HTTP 状态（成功时为 `200`），不包含上游异常细节。新增「上游异常日志」页，独立记录失败阶段、上游状态码、上游请求 ID、响应类型、上游主机和模型，并最多保存 64 KiB 的响应体或失败的 SSE 帧；已知渠道凭证会被脱敏，超长内容会标记截断。
@@ -34,24 +43,25 @@ OpenWrt AI Gateway 是面向 OpenWrt 24.10 及兼容 `opkg` 系统的 AI API 网
 
 ### 下载与安装（OpenWrt IPK / opkg）
 
-1. 前往 [GitHub Releases](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases) 下载与设备软件包架构匹配的 `luci-app-aigateway` IPK。若 v1.1.2 尚无相应附件，可按本文的源码构建步骤生成。
+1. 前往 [GitHub Releases](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.3) 下载与设备软件包架构匹配的 `luci-app-aigateway` IPK。若附件不可用，可按本文的源码构建步骤生成。
 2. 在 LuCI 的软件包页面上传安装，或通过 SSH 执行：
 
    ```sh
    # 示例文件名适用于 aarch64_cortex-a53，其他设备请替换为实际下载的文件名。
    opkg update
-   opkg install /tmp/luci-app-aigateway_1.1.2-1_aarch64_cortex-a53.ipk
+   opkg install /tmp/luci-app-aigateway_1.1.3-1_aarch64_cortex-a53.ipk
    ```
 
 3. 安装后进入 **服务 → AI Gateway**，设置管理密码、启用服务并保存应用。
 
 安装包包含 AI Gateway 服务和 LuCI 配置界面，适用于使用 `opkg`、LuCI 与 ucode 的 OpenWrt 发行版（例如 OpenWrt 24.10）。请按设备执行 `opkg print-architecture` 确认架构，不要仅根据 CPU 名称猜选。
 
-### 从 v1.1.1 升级到 v1.1.2
+### 从 v1.1.2 升级到 v1.1.3
 
 1. 执行 `/etc/init.d/aigateway stop`，再备份 `/etc/config/aigateway` 与整个 `/etc/aigateway/`。后者包含渠道、密钥配置及 `usage.db` 用量数据库。将备份保存到受保护的位置。
 2. 用上述 `opkg install /tmp/…ipk` 命令直接安装匹配架构的新包。安装后检查 LuCI 设置并执行 `/etc/init.d/aigateway restart`。
-3. 用已有下游 Key 请求 `/v1/models`，确认模型列表正常，再检查控制台中的用量和日志。升级后首次启动会一次性迁移此前保留的异常摘要，避免历史异常丢失。
+3. 用已有下游 Key 请求 `/v1/models`，确认模型列表正常，再检查控制台中的用量和日志。
+4. 数字预算换算默认启用，升级后数字预算转 OpenAI 会开始生效，可能增加上游思考开销。可在 **思考等级映射 → 数字预算换算** 调整或关闭。旧配置中 Gemini 的 `max` 映射会自动迁移到 `xhigh`。
 
 ### 快速配置
 
@@ -114,7 +124,7 @@ OpenAI Responses 同样使用 Bearer Key。Anthropic 客户端可使用 `x-api-k
 
 ### 架构与已知验证状态
 
-v1.1.2 沿用 v1.1.0 起的四种 IPK 架构：`aarch64_cortex-a53`、`aarch64_cortex-a72`、`aarch64_generic`、`x86_64`。`aarch64_cortex-a53` 曾在真机上验证。v1.1.2 的四种 IPK 均已通过交叉构建和包校验，尚未重新进行真机安装测试。[v1.1.2 下载](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.2)。 若安装失败，请提供设备型号、`opkg print-architecture` 输出和安装日志。
+v1.1.3 沿用 v1.1.0 起的四种 IPK 架构：`aarch64_cortex-a53`、`aarch64_cortex-a72`、`aarch64_generic`、`x86_64`。`aarch64_cortex-a53` 曾在真机上验证。v1.1.3 的四种 IPK 均已通过交叉构建和包校验，尚未重新进行真机安装测试。[v1.1.3 下载](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.3)。 若安装失败，请提供设备型号、`opkg print-architecture` 输出和安装日志。
 
 ### 故障排查
 
@@ -131,8 +141,8 @@ v1.1.2 沿用 v1.1.0 起的四种 IPK 架构：`aarch64_cortex-a53`、`aarch64_c
 需要 Go 1.24 或更新版本及 Python 3。示例：
 
 ```sh
-python3 openwrt/build-ipk.py --arch aarch64_cortex-a53 --version 1.1.2-1
-python3 openwrt/build-ipk.py --arch x86_64 --version 1.1.2-1
+python3 openwrt/build-ipk.py --arch aarch64_cortex-a53 --version 1.1.3-1
+python3 openwrt/build-ipk.py --arch x86_64 --version 1.1.3-1
 
 go test -race ./...
 go vet ./...
@@ -151,6 +161,15 @@ go vet ./...
 OpenWrt AI Gateway is an AI API gateway for OpenWrt 24.10 and compatible `opkg` systems. Manage upstream providers, model routes, and downstream API keys through LuCI, and give your LAN clients a unified AI API endpoint.
 
 > **Version and license:** Starting with version **1.0.0**, this project is released under the **GNU GPL, version 3 or later**. See `LICENSE` in the repository.
+
+### What's new in v1.1.3
+
+- **Numeric budget conversion.** **Reasoning level mappings → Numeric budget conversion** lets you edit token bands and budget-to-output ratio thresholds, and choose the base level from which the ratio applies. For OpenAI Chat and Responses targets, a numeric budget is first normalized to the source protocol's own level, then passed through the reasoning level mapping table, so existing custom mappings keep working. Anthropic and Gemini targets keep the exact budget.
+- **Default rules.** Token bands default to `1024 / 2048 / 8192 / 16384 / 32768` inclusive limits, selecting `minimal / low / medium / high / xhigh`, with larger budgets mapping to `max`. When the band is `medium` or higher and the source request sets a positive output limit, ratios of `10% / 25% / 50% / 75% / 90%` raise the level to `low / medium / high / xhigh / max`. The ratio only raises the level. Anthropic source budgets start at `low`.
+- **Gemini dynamic budget.** `thinkingBudget:-1` defaults to `native`: OpenAI requests omit the effort field, Anthropic requests send `adaptive`, and Gemini requests keep `-1`. You can instead pick a fixed level or reject automatic budgets across protocols. Gemini targets are capped at `xhigh`.
+- **No `max` for Gemini.** The Gemini source row and target options in the mapping page stop at `xhigh`. Old Gemini source `max` rules migrate to `xhigh`, and explicit `xhigh` rules win.
+- **Request details.** The original budget, its ratio to the maximum output, and the mapped level are recorded and included in NDJSON exports. Disable the conversion switch to restore HTTP 400 when a numeric budget is sent to OpenAI.
+- **UI change.** The request log page no longer carries export and offline analysis links; both log types are managed under **Settings → Log export and analysis**.
 
 ### What's new in v1.1.2
 
@@ -176,24 +195,25 @@ OpenWrt AI Gateway is an AI API gateway for OpenWrt 24.10 and compatible `opkg` 
 
 ### Download and install (OpenWrt IPK / opkg)
 
-1. Download the `luci-app-aigateway` IPK for your device's OpenWrt package architecture from [GitHub Releases](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases). If the matching v1.1.2 asset is unavailable, follow the build instructions below.
+1. Download the `luci-app-aigateway` IPK for your device's OpenWrt package architecture from [GitHub Releases](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.3). If no asset matches, follow the build instructions below.
 2. Upload and install it from LuCI's software page, or run over SSH:
 
    ```sh
    # Replace this example filename with the one you downloaded.
    opkg update
-   opkg install /tmp/luci-app-aigateway_1.1.2-1_aarch64_cortex-a53.ipk
+   opkg install /tmp/luci-app-aigateway_1.1.3-1_aarch64_cortex-a53.ipk
    ```
 
 3. Open **Services → AI Gateway**, set an administration password, enable the service, and save/apply.
 
 The package includes the gateway service and LuCI configuration interface. It is intended for OpenWrt distributions using `opkg`, LuCI, and ucode (for example, OpenWrt 24.10). Run `opkg print-architecture` on your router to identify the correct package; do not choose based on the CPU name alone.
 
-### Upgrade from v1.1.1 to v1.1.2
+### Upgrade from v1.1.2 to v1.1.3
 
 1. Run `/etc/init.d/aigateway stop` and back up `/etc/config/aigateway` and the entire `/etc/aigateway/` directory. The latter contains channel and key configuration and the `usage.db` database. Keep the backup in a protected location.
 2. Install the new IPK for your architecture with `opkg install` as shown above. Review the LuCI settings and run `/etc/init.d/aigateway restart`.
-3. Request `/v1/models` with an existing downstream key, then check usage and logs in the administration console. On first start after the upgrade, retained failure summaries are migrated once so earlier failures are not lost.
+3. Request `/v1/models` with an existing downstream key, then check usage and logs in the administration console.
+4. Numeric budget conversion is enabled by default, so numeric budgets sent to OpenAI start being converted and may increase upstream thinking cost. Adjust or disable it under **Reasoning level mappings → Numeric budget conversion**. Old Gemini `max` mappings migrate to `xhigh` automatically.
 
 ### Quick setup
 
@@ -256,7 +276,7 @@ New and rotated downstream keys use the `sk-` prefix; existing `aigw_` keys rema
 
 ### Architectures and test status
 
-v1.1.2 uses the same four IPK architectures as v1.1.0 onward: `aarch64_cortex-a53`, `aarch64_cortex-a72`, `aarch64_generic`, and `x86_64`. `aarch64_cortex-a53` has been tested on hardware. All four v1.1.2 packages passed cross-build and package validation; hardware installation is still pending for v1.1.2. [v1.1.2 downloads](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.2). If installation fails, provide your device model, the output of `opkg print-architecture`, and the installation log.
+v1.1.3 uses the same four IPK architectures as v1.1.0 onward: `aarch64_cortex-a53`, `aarch64_cortex-a72`, `aarch64_generic`, and `x86_64`. `aarch64_cortex-a53` has been tested on hardware. All four v1.1.3 packages passed cross-build and package validation; hardware installation is still pending for v1.1.3. [v1.1.3 downloads](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.3). If installation fails, provide your device model, the output of `opkg print-architecture`, and the installation log.
 
 ### Troubleshooting
 
@@ -273,8 +293,8 @@ v1.1.2 uses the same four IPK architectures as v1.1.0 onward: `aarch64_cortex-a5
 Requires Go 1.24 or newer and Python 3. Example commands:
 
 ```sh
-python3 openwrt/build-ipk.py --arch aarch64_cortex-a53 --version 1.1.2-1
-python3 openwrt/build-ipk.py --arch x86_64 --version 1.1.2-1
+python3 openwrt/build-ipk.py --arch aarch64_cortex-a53 --version 1.1.3-1
+python3 openwrt/build-ipk.py --arch x86_64 --version 1.1.3-1
 
 go test -race ./...
 go vet ./...

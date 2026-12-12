@@ -21,12 +21,34 @@ func ReasoningLevelOptions() []ReasoningLevels {
 		{OpenAIChat, openAIReasoningLevels(), openAIReasoningLevels()},
 		{OpenAIResponses, openAIReasoningLevels(), openAIReasoningLevels()},
 		{AnthropicMessages, []string{"disabled", "low", "medium", "high", "xhigh", "max"}, []string{"disabled", "low", "medium", "high", "xhigh", "max"}},
-		{Gemini, []string{"disabled", "minimal", "low", "medium", "high", "xhigh", "max"}, []string{"disabled", "minimal", "low", "medium", "high", "xhigh"}},
+		{Gemini, geminiReasoningLevels(), geminiReasoningLevels()},
 	}
 }
 
 func openAIReasoningLevels() []string {
 	return []string{"disabled", "minimal", "low", "medium", "high", "xhigh", "max"}
+}
+
+func geminiReasoningLevels() []string {
+	return []string{"disabled", "minimal", "low", "medium", "high", "xhigh"}
+}
+
+// MigrateLegacyGeminiMax folds old Gemini source MAX rules into XHIGH.
+// An explicit XHIGH rule takes precedence when both were saved.
+func (m ReasoningMappings) MigrateLegacyGeminiMax() {
+	for _, levels := range m[Gemini] {
+		if legacy, ok := levels["max"]; ok {
+			if _, exists := levels["xhigh"]; !exists {
+				levels["xhigh"] = legacy
+			}
+			delete(levels, "max")
+		}
+		for source, mapped := range levels {
+			if mapped == "max" {
+				levels[source] = "xhigh"
+			}
+		}
+	}
 }
 
 func (m ReasoningMappings) Validate() error {
@@ -45,7 +67,7 @@ func (m ReasoningMappings) Validate() error {
 				return fmt.Errorf("无效的思考等级映射方向 %q → %q", from, to)
 			}
 			for level, mapped := range levels {
-				if !slices.Contains(source.SourceLevels, level) || !slices.Contains(target.TargetLevels, mapped) {
+				if !slices.Contains(source.SourceLevels, level) || !slices.Contains(target.TargetLevels, mapped) || (from == Gemini && mapped == "max") {
 					return fmt.Errorf("无效的思考等级映射 %s %q → %s %q", from, level, to, mapped)
 				}
 			}
@@ -66,6 +88,17 @@ func (m ReasoningMappings) Clone() ReasoningMappings {
 		}
 	}
 	return out
+}
+
+func normalizeSourceReasoningLevel(from Protocol, level string) string {
+	switch {
+	case from == AnthropicMessages && level == "minimal":
+		return "low"
+	case from == Gemini && level == "max":
+		return "xhigh"
+	default:
+		return level
+	}
 }
 
 func defaultReasoningLevel(to Protocol, level string) string {
@@ -93,7 +126,7 @@ func DefaultReasoningMappings() ReasoningMappings {
 			}
 			levels := make(map[string]string)
 			for _, level := range source.SourceLevels {
-				levels[level] = defaultReasoningLevel(target.ID, level)
+				levels[level] = defaultReasoningLevel(target.ID, normalizeSourceReasoningLevel(source.ID, level))
 			}
 			defaults[source.ID][target.ID] = levels
 		}
@@ -105,8 +138,12 @@ func (m ReasoningMappings) resolve(from, to Protocol, level string) string {
 	if level == "" {
 		return ""
 	}
+	level = normalizeSourceReasoningLevel(from, level)
 	if mapped := m[from][to][level]; mapped != "" {
-		return mapped
+		if from == Gemini && mapped == "max" {
+			mapped = "xhigh"
+		}
+		return defaultReasoningLevel(to, mapped)
 	}
 	return defaultReasoningLevel(to, level)
 }

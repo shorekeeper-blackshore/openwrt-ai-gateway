@@ -34,6 +34,8 @@ func (m *metrics) record(r gateway.Record) error {
 	entry := meter.Entry{
 		Time: r.Time, IP: r.IP, KeyID: r.KeyID, KeyName: r.KeyName, Model: r.Model, Channel: r.Channel,
 		Protocol: r.Protocol, DownstreamReasoning: r.DownstreamReasoning, UpstreamReasoning: r.UpstreamReasoning,
+		ReasoningBudget: r.ReasoningBudget.Budget, ReasoningRatio: r.ReasoningBudget.Ratio,
+		ReasoningMapped: r.ReasoningBudget.Mapped, ReasoningAuto: r.ReasoningBudget.Auto,
 		Status: r.Status, InputTokens: r.Input, CachedInputTokens: r.CachedInputTokens,
 		OutputTokens: r.Output, TotalTokens: r.Total, UsageKnown: r.Known, Duration: r.Duration,
 		UpstreamStatus: r.UpstreamStatus, RequestID: r.RequestID,

@@ -54,6 +54,10 @@
         (row.upstream_status !== undefined && !Number.isSafeInteger(row.upstream_status)) ||
         ![row.request_id, row.channel, row.ip, row.protocol, row.downstream_reasoning, row.upstream_reasoning, row.upstream_error]
           .every(value => value === undefined || typeof value === 'string') ||
+        (row.reasoning_budget !== undefined && (!Number.isInteger(row.reasoning_budget) || row.reasoning_budget < -1)) ||
+        (row.reasoning_ratio !== undefined && (!Number.isFinite(row.reasoning_ratio) || row.reasoning_ratio < 0)) ||
+        (row.reasoning_mapped !== undefined && typeof row.reasoning_mapped !== 'string') ||
+        (row.reasoning_auto !== undefined && typeof row.reasoning_auto !== 'boolean') ||
         (row.cached_input_tokens !== undefined && !tokenString(row.cached_input_tokens)) ||
         ![row.input_tokens, row.output_tokens, row.total_tokens].every(tokenString)) {
       throw new Error('日志记录字段不完整或无效');
@@ -216,6 +220,8 @@
         channel: row.channel ?? '', ip: row.ip ?? '', protocol: row.protocol ?? '', status: row.status,
         upstream_status: row.upstream_status,
         downstream_reasoning: row.downstream_reasoning, upstream_reasoning: row.upstream_reasoning,
+        reasoning_budget: row.reasoning_budget, reasoning_ratio: row.reasoning_ratio,
+        reasoning_mapped: row.reasoning_mapped, reasoning_auto: row.reasoning_auto,
         usage_known: row.usage_known, input_tokens: row.input_tokens, output_tokens: row.output_tokens,
         total_tokens: row.total_tokens, cached_input_tokens: tokens?.cached?.toString(), duration_ms: row.duration_ms,
       },

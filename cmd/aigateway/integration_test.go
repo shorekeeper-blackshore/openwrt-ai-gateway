@@ -90,6 +90,7 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 		type view struct {
 			Defaults  protocol.ReasoningMappings
 			Overrides protocol.ReasoningMappings
+			Protocols []protocol.ReasoningLevels
 		}
 		read := func(raw []byte) view {
 			t.Helper()
@@ -100,6 +101,11 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 			if out.Defaults[protocol.Chat][protocol.Gemini]["max"] != "xhigh" || out.Defaults[protocol.Chat][protocol.AnthropicMessages]["max"] != "max" {
 				t.Fatalf("incorrect defaults: %s", raw)
 			}
+			for _, capability := range out.Protocols {
+				if capability.ID == protocol.Gemini && (strings.Join(capability.SourceLevels, ",") != "disabled,minimal,low,medium,high,xhigh" || strings.Join(capability.TargetLevels, ",") != "disabled,minimal,low,medium,high,xhigh") {
+					t.Fatalf("incorrect Gemini levels: %+v", capability)
+				}
+			}
 			return out
 		}
 		if len(read(call("GET", path, nil, 200)).Overrides) != 0 {
@@ -108,6 +114,8 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 		for _, payload := range []string{
 			`{"overrides":{"openai_chat":{"openai_chat":{"low":"medium"}}}}`,
 			`{"overrides":{"openai_chat":{"gemini":{"low":"max"}}}}`,
+			`{"overrides":{"gemini":{"openai_responses":{"max":"low"}}}}`,
+			`{"overrides":{"gemini":{"openai_responses":{"xhigh":"max"}}}}`,
 			`{"overrides":{"anthropic_messages":{"openai_chat":{"minimal":"low"}}}}`,
 		} {
 			call("PUT", path, json.RawMessage(payload), 400)
@@ -280,6 +288,78 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 		check("/v1/messages", strings.Replace(cross, `,"thinking":{"type":"adaptive"},"output_config":{"effort":"max"}`, "", 1), "unspecified", "", "")
 		call("DELETE", path, nil, 200)
 		check("/v1/messages", cross, "max", "max", "high")
+	})
+	t.Run("budget conversion reaches OpenAI and persists diagnostics", func(t *testing.T) {
+		const body = `{"model":"demo","stream":true,"max_tokens":5000,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":4000}}`
+		infer := func() *httptest.ResponseRecorder {
+			request := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body))
+			request.Header.Set("x-api-key", key["key"])
+			response := httptest.NewRecorder()
+			api.ServeHTTP(response, request)
+			return response
+		}
+		if got := infer(); got.Code != 200 {
+			t.Fatalf("inference %d: %s", got.Code, got.Body)
+		}
+		select {
+		case got := <-forwardedEfforts:
+			if got != "xhigh" {
+				t.Fatalf("forwarded effort = %q, want xhigh", got)
+			}
+		default:
+			t.Fatal("forwarded effort missing")
+		}
+		for _, path := range []string{"/api/admin/logs?limit=1", "/api/admin/logs/export"} {
+			raw := call("GET", path, nil, 200)
+			for _, field := range []string{`"reasoning_budget":4000`, `"reasoning_ratio":0.8`, `"reasoning_mapped":"xhigh"`} {
+				if !bytes.Contains(raw, []byte(field)) {
+					t.Fatalf("%s missing %s: %s", path, field, raw)
+				}
+			}
+		}
+		policy := protocol.DefaultReasoningBudgetPolicy()
+		const settings = "/api/admin/reasoning-budget"
+		policy.RatioFloors[3].Ratio = 0.85
+		call("PUT", settings, map[string]any{"policy": policy}, 200)
+		if got := infer(); got.Code != 200 {
+			t.Fatalf("inference after threshold change %d: %s", got.Code, got.Body)
+		}
+		select {
+		case got := <-forwardedEfforts:
+			if got != "high" {
+				t.Fatalf("forwarded effort after threshold change = %q, want high", got)
+			}
+		default:
+			t.Fatal("forwarded effort missing after threshold change")
+		}
+		policy.Bands[1].MaxTokens = 4000
+		call("PUT", settings, map[string]any{"policy": policy}, 200)
+		if got := infer(); got.Code != 200 {
+			t.Fatalf("inference after band change %d: %s", got.Code, got.Body)
+		}
+		select {
+		case got := <-forwardedEfforts:
+			if got != "low" {
+				t.Fatalf("forwarded effort after band change = %q, want low", got)
+			}
+		default:
+			t.Fatal("forwarded effort missing after band change")
+		}
+		policy.Enabled = false
+		call("PUT", settings, map[string]any{"policy": policy}, 200)
+		if got := infer(); got.Code != 400 || !strings.Contains(got.Body.String(), "budget") {
+			t.Fatalf("disabled conversion %d: %s", got.Code, got.Body)
+		}
+		select {
+		case got := <-forwardedEfforts:
+			t.Fatalf("disabled conversion reached upstream with %q", got)
+		default:
+		}
+		raw := call("GET", "/api/admin/logs?limit=1", nil, 200)
+		if !bytes.Contains(raw, []byte(`"reasoning_budget":4000`)) || bytes.Contains(raw, []byte(`"reasoning_mapped"`)) {
+			t.Fatalf("rejected request should log only the source budget: %s", raw)
+		}
+		call("PUT", settings, map[string]bool{"reset": true}, 200)
 	})
 	call("PUT", "/api/admin/channels/other", config.Channel{Name: "Other", Protocol: "chat", BaseURL: upstream.URL}, 200)
 	call("PUT", "/api/admin/models/other-model", config.Model{ChannelID: "other", UpstreamModel: "other", Enabled: true}, 200)

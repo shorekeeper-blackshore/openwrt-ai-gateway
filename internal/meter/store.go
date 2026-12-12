@@ -33,9 +33,13 @@ var (
 // Entry is the completed request information retained by the ledger. UsageKnown
 // distinguishes a known zero-token response from an unavailable usage report.
 type Entry struct {
-	KeyName             string `json:"key_name,omitempty"`
-	Protocol            string `json:"protocol,omitempty"`
-	DownstreamReasoning string `json:"downstream_reasoning,omitempty"`
+	KeyName             string   `json:"key_name,omitempty"`
+	Protocol            string   `json:"protocol,omitempty"`
+	DownstreamReasoning string   `json:"downstream_reasoning,omitempty"`
+	ReasoningBudget     int64    `json:"reasoning_budget,omitempty"`
+	ReasoningRatio      *float64 `json:"reasoning_ratio,omitempty"`
+	ReasoningMapped     string   `json:"reasoning_mapped,omitempty"`
+	ReasoningAuto       bool     `json:"reasoning_auto,omitempty"`
 	// Keep old request-side values from being misread as response metadata.
 	UpstreamReasoning string        `json:"upstream_reported_reasoning,omitempty"`
 	Time              time.Time     `json:"time"`
