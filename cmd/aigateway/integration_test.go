@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -208,6 +209,37 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 	requireUsage("today")
 	if log := call("GET", "/api/admin/logs", nil, 200); !bytes.Contains(log, []byte(`"rows":[]`)) {
 		t.Fatalf("uncleared logs: %s", log)
+	}
+	const privateRequest = "private-test-value"
+	for _, tc := range []struct {
+		body   string
+		status int
+		cancel bool
+	}{
+		{body: `{"model": "` + privateRequest + `", "messages":`, status: http.StatusBadRequest},
+		{body: `{"model": "` + privateRequest + `"}`, status: http.StatusForbidden},
+		{body: `{"model":`, status: http.StatusBadRequest, cancel: true},
+	} {
+		request := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(tc.body))
+		request.Header.Set("x-api-key", key["key"])
+		if tc.cancel {
+			ctx, cancel := context.WithCancel(request.Context())
+			cancel()
+			request = request.WithContext(ctx)
+		}
+		response := httptest.NewRecorder()
+		api.ServeHTTP(response, request)
+		if response.Code != tc.status {
+			t.Fatalf("request validation: got %d, want %d", response.Code, tc.status)
+		}
+	}
+	raw = call("GET", "/api/admin/upstream-errors?direction=downstream", nil, 200)
+	var exceptions admin.UpstreamErrorPage
+	if err := json.Unmarshal(raw, &exceptions); err != nil || len(exceptions.Rows) != 2 || bytes.Contains(raw, []byte(privateRequest)) || bytes.Contains(raw, []byte(key["key"])) {
+		t.Fatalf("unexpected downstream exceptions or sensitive data (%v)", err)
+	}
+	if exceptions.Rows[0].Stage != "model_access" || exceptions.Rows[1].Stage != "request_validation" || exceptions.Rows[0].Direction != "downstream" || exceptions.Rows[1].Direction != "downstream" {
+		t.Fatalf("wrong downstream exception rows: %+v", exceptions.Rows)
 	}
 	call("DELETE", "/api/admin/usage", map[string]any{}, 200)
 	if usage := call("GET", "/api/admin/usage?period=today", nil, 200); !bytes.Contains(usage, []byte(`"rows":[]`)) {

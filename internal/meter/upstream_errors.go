@@ -21,7 +21,9 @@ var (
 )
 
 // UpstreamFailure is the diagnostic payload stored with a failed request.
+// The name and JSON keys are retained for compatibility with upstream diagnostics.
 type UpstreamFailure struct {
+	Direction     string `json:"direction,omitempty"`
 	Stage         string `json:"stage"`
 	Summary       string `json:"upstream_error"`
 	Detail        string `json:"detail,omitempty"`
@@ -193,6 +195,7 @@ func trimUpstreamErrors(tx *bolt.Tx, size, maxBytes uint64) error {
 
 type UpstreamErrorQuery struct {
 	KeyID, Model, Channel, Stage string
+	Direction                    string
 	Status                       *int
 	Before                       uint64
 	Limit                        int
@@ -258,6 +261,10 @@ func (l *Ledger) QueryUpstreamErrors(ctx context.Context, query UpstreamErrorQue
 				if row.ID != scanBefore || row.ID == 0 {
 					return errors.New("meter: mismatched upstream error ID")
 				}
+				row.normalizeDirection()
+				if query.Direction != "" && query.Direction != row.Failure.Direction {
+					continue
+				}
 				if query.IncludeFilters {
 					if row.Entry.Model != "" {
 						models[row.Entry.Model] = struct{}{}
@@ -268,7 +275,9 @@ func (l *Ledger) QueryUpstreamErrors(ctx context.Context, query UpstreamErrorQue
 					if row.Failure.Stage != "" {
 						stages[row.Failure.Stage] = struct{}{}
 					}
-					statuses[row.Entry.UpstreamStatus] = struct{}{}
+					if row.Failure.Direction == "upstream" {
+						statuses[row.Entry.UpstreamStatus] = struct{}{}
+					}
 				}
 				if pageFull || (query.Before != 0 && row.ID >= query.Before) || !query.matches(row) {
 					continue
@@ -299,7 +308,7 @@ func (q UpstreamErrorQuery) matches(row UpstreamErrorEntry) bool {
 		(q.Model == "" || q.Model == row.Entry.Model) &&
 		(q.Channel == "" || q.Channel == row.Entry.Channel) &&
 		(q.Stage == "" || q.Stage == row.Failure.Stage) &&
-		(q.Status == nil || *q.Status == row.Entry.UpstreamStatus)
+		(q.Status == nil || (row.Failure.Direction == "upstream" && *q.Status == row.Entry.UpstreamStatus))
 }
 
 func sortedSet[T ~string | ~int](set map[T]struct{}) []T {
@@ -311,6 +320,29 @@ func sortedSet[T ~string | ~int](set map[T]struct{}) []T {
 	return out
 }
 
+func (row *UpstreamErrorEntry) normalizeDirection() {
+	if row.Failure.Direction == "" { // Historical rows omit direction.
+		row.Failure.Direction = "upstream"
+	}
+}
+
 func (l *Ledger) ExportUpstreamErrors(ctx context.Context, write func(sourceID string, rows []UpstreamErrorEntry) error) error {
-	return exportLedgerRows(l, ctx, ledgerUpstreamErrors, ledgerUpstreamErrorSource, func(row UpstreamErrorEntry) uint64 { return row.ID }, write)
+	return exportLedgerRows(l, ctx, ledgerUpstreamErrors, ledgerUpstreamErrorSource, func(row UpstreamErrorEntry) uint64 { return row.ID }, func(source string, rows []UpstreamErrorEntry) error {
+		for i := range rows {
+			rows[i].normalizeDirection()
+		}
+		return write(source, rows)
+	})
+}
+
+// AddRejectedRequest records an exception for a pre-metering rejection.
+func (l *Ledger) AddRejectedRequest(e Entry, failure UpstreamFailure) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.db == nil {
+		return errors.New("meter: ledger closed")
+	}
+	return l.db.Update(func(tx *bolt.Tx) error {
+		return putUpstreamError(tx, e, failure, uint64(l.policy.UpstreamErrorMaxBytes))
+	})
 }

@@ -191,8 +191,13 @@
     return select;
   }
 
+  const exceptionDirection = row => row.direction === 'downstream' ? 'downstream' : 'upstream';
+  const exceptionDirections = [['upstream', '上游'], ['downstream', '下游']];
+  const exceptionDirectionLabel = row => exceptionDirection(row) === 'downstream' ? '下游' : '上游';
+
   function logFilters({keys, models, channels, key = '', model = '', channel = '', limit = 20,
-    onApply, statuses, status = '', stages, stage = '', upstreamStatuses, upstreamStatus = ''}) {
+    onApply, statuses, status = '', stages, stage = '', upstreamStatuses, upstreamStatus = '',
+    directions, direction = ''}) {
     const form = element('form', null, 'filters usage-log-filters');
     function filter(label, all, choices, current) {
       const options = [['', all], ...choices];
@@ -205,6 +210,7 @@
     const modelInput = filter('模型筛选', '全部模型', models, model);
     const channelInput = filter('上游渠道筛选', '全部上游渠道', channels, channel);
     const statusInput = statuses && filter('状态筛选', '全部状态', statuses, status);
+    const directionInput = directions && filter('异常来源筛选', '全部异常来源', exceptionDirections, direction);
     const stageInput = stages && filter('异常阶段筛选', '全部异常阶段', stages, stage);
     const upstreamStatusInput = upstreamStatuses && filter('上游 HTTP 状态筛选', '全部上游 HTTP 状态', upstreamStatuses, upstreamStatus);
     const pageSize = filterSelect('每页条数', [20, 50, 100].map(n => [String(n), `${n} 条/页`]), String(limit));
@@ -215,7 +221,7 @@
       event.preventDefault();
       onApply({key: keyInput.value, model: modelInput.value, channel: channelInput.value,
         status: statusInput?.value ?? '', stage: stageInput?.value ?? '',
-        upstreamStatus: upstreamStatusInput?.value ?? '', limit: Number(pageSize.value)});
+        upstreamStatus: upstreamStatusInput?.value ?? '', direction: directionInput?.value ?? '', limit: Number(pageSize.value)});
     });
     return form;
   }
@@ -223,14 +229,14 @@
   function logPage({rows, page, hasPrevious, hasNext, onPrevious, onNext, total, pages, exceptions = false}) {
     const content = element('div');
     const {wrapper, body} = exceptions
-      ? makeTable(exceptionHeadings, '上游异常', 'exception-table')
+      ? makeTable(exceptionHeadings, '异常日志', 'exception-table')
       : makeTable(logHeadings, '请求日志', 'log-table');
     for (const row of rows) {
       if (exceptions) appendException(body, row);
       else appendRow(body, logCells(row));
     }
     if (!rows.length) {
-      noticeRow(body, exceptions ? '没有符合条件的上游异常。' : '没有符合条件的请求。',
+      noticeRow(body, exceptions ? '没有符合条件的异常。' : '没有符合条件的请求。',
         exceptions ? exceptionHeadings.length : logHeadings.length);
     }
     const pager = element('div', null, 'pagination usage-log-pager');
@@ -249,16 +255,18 @@
     return content;
   }
 
-  const exceptionHeadings = ['时间', '密钥', '模型', '上游渠道', '异常阶段', '上游 HTTP 状态', '上游异常', '详情'];
+  const exceptionHeadings = ['时间', '来源', '密钥', '模型', '上游渠道', '异常阶段', '下游 HTTP 状态', '上游 HTTP 状态', '异常信息', '详情'];
   const shown = value => value === undefined || value === null || value === '' ? '—' : String(value);
   const upstreamStatusLabel = value => Number(value) ? String(value) : '未收到 HTTP 状态';
   function appendException(body, row) {
     const toggle = element('button', '查看详情');
     toggle.type = 'button';
     toggle.setAttribute('aria-expanded', 'false');
-    const summary = appendRow(body, [shown(row.time), shown(row.key_name || row.key_id), shown(row.model),
-      shown(row.channel), shown(row.stage), upstreamStatusLabel(row.upstream_status), shown(row.upstream_error), toggle]);
-    summary.cells[6].className = 'exception-error';
+    const upstream = exceptionDirection(row) === 'upstream';
+    const summary = appendRow(body, [shown(row.time), exceptionDirectionLabel(row), shown(row.key_name || row.key_id),
+      shown(row.model), shown(row.channel), shown(row.stage), shown(row.status || null),
+      upstream ? upstreamStatusLabel(row.upstream_status) : '—', shown(row.upstream_error), toggle]);
+    summary.cells[8].className = 'exception-error';
     let detail;
     toggle.addEventListener('click', () => {
       if (detail) {
@@ -282,14 +290,17 @@
       ];
       const list = element('dl');
       for (const [label, value] of fields) list.append(element('dt', label), element('dd', shown(value)));
-      cell.append(list, element('h3', row.upstream_body_truncated ? '上游响应正文（已截断）' : '上游响应正文'));
-      if (row.upstream_body) {
-        const pre = element('pre', row.upstream_body, 'exception-body');
-        pre.tabIndex = 0;
-        pre.setAttribute('aria-label', '上游响应正文');
-        cell.append(pre);
-      } else {
-        cell.append(element('p', '未记录正文。', 'muted'));
+      cell.append(list);
+      if (upstream) {
+        cell.append(element('h3', row.upstream_body_truncated ? '上游响应正文（已截断）' : '上游响应正文'));
+        if (row.upstream_body) {
+          const pre = element('pre', row.upstream_body, 'exception-body');
+          pre.tabIndex = 0;
+          pre.setAttribute('aria-label', '上游响应正文');
+          cell.append(pre);
+        } else {
+          cell.append(element('p', '未记录正文。', 'muted'));
+        }
       }
       summary.after(detail);
       toggle.textContent = '收起详情';
@@ -375,5 +386,6 @@
   window.addEventListener('resize', positionBubble);
 
   window.UsageDisplay = Object.freeze({token, percent, integer, grouped, parseJSON, totals, logHeadings, logCells,
-    usageTable, logFilters, logPage, upstreamStatusLabel, bubbleVisible: () => Boolean(activeTrigger?.isConnected), hideBubble});
+    usageTable, logFilters, logPage, upstreamStatusLabel, exceptionDirection, exceptionDirectionLabel,
+    bubbleVisible: () => Boolean(activeTrigger?.isConnected), hideBubble});
 })();

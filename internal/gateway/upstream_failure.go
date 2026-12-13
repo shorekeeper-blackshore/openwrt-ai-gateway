@@ -15,10 +15,17 @@ import (
 // Keep diagnostic records bounded on small routers. SSE capture is limited to the failed frame.
 const maxUpstreamDiagnosticBody = 64 << 10
 
-// UpstreamFailure contains admin-only diagnostics. Summary alone may be sent downstream.
+const downstreamDirection = "downstream"
+
+// UpstreamFailure contains admin-only diagnostics. An empty direction denotes an upstream failure.
 type UpstreamFailure struct {
+	Direction                                                                   string
 	Stage, Summary, Detail, Body, RequestID, ContentType, Protocol, Model, Host string
 	BodyTruncated, Stream                                                       bool
+}
+
+func downstreamFailure(stage, summary string, stream bool) *UpstreamFailure {
+	return &UpstreamFailure{Direction: downstreamDirection, Stage: stage, Summary: summary, Stream: stream}
 }
 
 func requestID() string {

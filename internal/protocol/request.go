@@ -242,8 +242,10 @@ func checkCrossRequest(from, to Protocol, root object) error {
 			return unsupported("server-side response state")
 		}
 	case AnthropicMessages:
-		if first(root["mcp_servers"], root["context_management"], root["container"], root["betas"]) != nil {
-			return unsupported("Anthropic request options")
+		// These native options are omitted when rebuilding a cross-protocol
+		// request. Native Anthropic requests bypass this check.
+		for _, key := range []string{"mcp_servers", "context_management", "container", "betas"} {
+			delete(root, key)
 		}
 	case Gemini:
 		generation := obj(root["generationConfig"])

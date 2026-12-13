@@ -1,17 +1,20 @@
 package admin
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 )
 
 type UpstreamErrorQuery struct {
 	LogQuery
-	Stage  string
-	Status *int
+	Direction string
+	Stage     string
+	Status    *int
 }
 
 type UpstreamErrorDetails struct {
+	Direction         string `json:"direction"`
 	Stage             string `json:"stage"`
 	Summary           string `json:"upstream_error"`
 	Detail            string `json:"detail,omitempty"`
@@ -45,16 +48,25 @@ type UpstreamErrorPage struct {
 	Statuses   []int                 `json:"upstream_statuses,omitempty"`
 }
 
+func validExceptionDirection(direction string) bool {
+	return direction == "" || direction == "upstream" || direction == "downstream"
+}
+
 func (s *Server) upstreamErrors(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	direction := q.Get("direction")
+	if !validExceptionDirection(direction) {
+		s.fail(w, http.StatusBadRequest, "invalid direction")
+		return
+	}
 	if s.metrics == nil {
 		s.json(w, http.StatusOK, UpstreamErrorPage{Rows: []UpstreamErrorRecord{}})
 		return
 	}
-	q := r.URL.Query()
 	query := UpstreamErrorQuery{LogQuery: LogQuery{
 		KeyID: q.Get("key_id"), Model: q.Get("model"), Channel: q.Get("channel"),
 		Limit: 100, Before: q.Get("before"), IncludeFilters: q.Get("include_filters") == "1",
-	}, Stage: q.Get("stage")}
+	}, Stage: q.Get("stage"), Direction: direction}
 	if value := q.Get("limit"); value != "" {
 		limit, err := strconv.Atoi(value)
 		if err != nil || limit < 1 || limit > 500 {
@@ -87,9 +99,16 @@ func (s *Server) upstreamErrors(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) exportUpstreamErrors(w http.ResponseWriter, r *http.Request) {
+	direction := r.URL.Query().Get("direction")
+	if !validExceptionDirection(direction) {
+		s.fail(w, http.StatusBadRequest, "invalid direction")
+		return
+	}
 	if s.metrics == nil {
 		s.fail(w, http.StatusServiceUnavailable, "upstream errors unavailable")
 		return
 	}
-	serveLogExport(s, w, r, &s.exportingUpstreamErrors, logExportHeader{Format: "ai-gateway-upstream-errors", Version: 1}, "ai-gateway-upstream-errors", s.metrics.ExportUpstreamErrors)
+	serveLogExport(s, w, r, &s.exportingUpstreamErrors, logExportHeader{Format: "ai-gateway-upstream-errors", Version: 1}, "ai-gateway-upstream-errors", func(ctx context.Context, write func(string, []ExportUpstreamErrorRecord) error) error {
+		return s.metrics.ExportUpstreamErrors(ctx, direction, write)
+	})
 }

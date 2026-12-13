@@ -32,7 +32,7 @@ func (r Retention) Validate() error {
 		return errors.New("日志明细存储上限超出范围")
 	}
 	if r.UpstreamErrorLogMaxBytes <= 0 || r.UpstreamErrorLogMaxBytes > MaxRetentionBytes {
-		return errors.New("上游异常日志存储上限超出范围")
+		return errors.New("异常日志存储上限超出范围")
 	}
 	return nil
 }
@@ -116,7 +116,7 @@ func (in RetentionInput) Parse(defaults Retention, legacy bool) (Retention, erro
 			r.UpstreamErrorLogMaxBytes, err = ParseRetentionBytes(text)
 		}
 		if err != nil {
-			return Retention{}, errors.New("上游异常日志存储上限须为正整数，可加 K、M 或 G 后缀")
+			return Retention{}, errors.New("异常日志存储上限须为正整数，可加 K、M 或 G 后缀")
 		}
 	}
 	return r, r.Validate()

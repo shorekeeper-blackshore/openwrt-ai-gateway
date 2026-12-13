@@ -31,7 +31,15 @@ func (m *metrics) ResetKeyQuota(keyID string) error {
 }
 
 func (m *metrics) record(r gateway.Record) error {
-	entry := meter.Entry{
+	return m.ledger.AddWithUpstreamError(toMeterEntry(r), toMeterFailure(r.UpstreamFailure))
+}
+
+func (m *metrics) recordRejectedRequest(r gateway.Record) error {
+	return m.ledger.AddRejectedRequest(toMeterEntry(r), *toMeterFailure(r.UpstreamFailure))
+}
+
+func toMeterEntry(r gateway.Record) meter.Entry {
+	return meter.Entry{
 		Time: r.Time, IP: r.IP, KeyID: r.KeyID, KeyName: r.KeyName, Model: r.Model, Channel: r.Channel,
 		Protocol: r.Protocol, DownstreamReasoning: r.DownstreamReasoning, UpstreamReasoning: r.UpstreamReasoning,
 		ReasoningBudget: r.ReasoningBudget.Budget, ReasoningRatio: r.ReasoningBudget.Ratio,
@@ -40,15 +48,16 @@ func (m *metrics) record(r gateway.Record) error {
 		OutputTokens: r.Output, TotalTokens: r.Total, UsageKnown: r.Known, Duration: r.Duration,
 		UpstreamStatus: r.UpstreamStatus, RequestID: r.RequestID,
 	}
-	var failure *meter.UpstreamFailure
-	if r.UpstreamFailure != nil {
-		f := r.UpstreamFailure
-		failure = &meter.UpstreamFailure{
-			Stage: f.Stage, Summary: f.Summary, Detail: f.Detail, Body: f.Body, BodyTruncated: f.BodyTruncated,
-			RequestID: f.RequestID, ContentType: f.ContentType, Protocol: f.Protocol, Model: f.Model, Host: f.Host, Stream: f.Stream,
-		}
+}
+
+func toMeterFailure(f *gateway.UpstreamFailure) *meter.UpstreamFailure {
+	if f == nil {
+		return nil
 	}
-	return m.ledger.AddWithUpstreamError(entry, failure)
+	return &meter.UpstreamFailure{
+		Direction: f.Direction, Stage: f.Stage, Summary: f.Summary, Detail: f.Detail, Body: f.Body, BodyTruncated: f.BodyTruncated,
+		RequestID: f.RequestID, ContentType: f.ContentType, Protocol: f.Protocol, Model: f.Model, Host: f.Host, Stream: f.Stream,
+	}
 }
 
 func (m *metrics) Usage(keyID string, from, to time.Time) []admin.UsageTotal {

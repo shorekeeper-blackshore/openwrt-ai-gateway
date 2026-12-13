@@ -75,7 +75,18 @@ func TestLogExportAndAnonymousAnalysis(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	srv := httptest.NewServer(admin.New(cfg, passwordFile, time.UTC, newMetrics(ledger, cfg)))
+	m := newMetrics(ledger, cfg)
+	api := gateway.New(cfg, m.record)
+	api.SetRejectedRequestRecorder(m.recordRejectedRequest)
+	const rejectedSecret = "sk-unrecognized-test-only-credential"
+	req := httptest.NewRequest(http.MethodPost, "/v1beta/models/unknown:generateContent?key="+rejectedSecret, strings.NewReader(`{"secret":"private-request-body"}`))
+	rejected := httptest.NewRecorder()
+	api.ServeHTTP(rejected, req)
+	rejectedID := rejected.Header().Get("X-Request-ID")
+	if rejected.Code != http.StatusUnauthorized || rejectedID == "" {
+		t.Fatalf("gateway rejection = %d, request ID %q", rejected.Code, rejectedID)
+	}
+	srv := httptest.NewServer(admin.New(cfg, passwordFile, time.UTC, m))
 	defer srv.Close()
 	client := srv.Client()
 	client.Jar, err = cookiejar.New(nil)
@@ -158,7 +169,27 @@ func TestLogExportAndAnonymousAnalysis(t *testing.T) {
 		}
 		return page
 	}
-	failures := getUpstream("?limit=1&include_filters=1")
+	allFailures := getUpstream("")
+	if len(allFailures.Rows) != 3 || allFailures.Rows[0].Direction != "downstream" {
+		t.Fatalf("wrong combined exception log page: %+v", allFailures)
+	}
+	downstream := getUpstream("?direction=downstream&include_filters=1")
+	if len(downstream.Rows) != 1 || len(downstream.Statuses) != 0 || strings.Join(downstream.Stages, ",") != "auth" {
+		t.Fatalf("wrong downstream exception log facets: %+v", downstream)
+	}
+	rejectedRow := downstream.Rows[0]
+	if rejectedRow.ID != "3" || rejectedRow.RequestID != rejectedID || rejectedRow.Status != http.StatusUnauthorized || rejectedRow.Stage != "auth" || rejectedRow.KeyID != "" || rejectedRow.Model != "" || rejectedRow.Body != "" || rejectedRow.Detail != "" || rejectedRow.UpstreamStatus != 0 {
+		t.Fatalf("wrong rejected request row: %+v", rejectedRow)
+	}
+	if zero := getUpstream("?upstream_status=0"); len(zero.Rows) != 1 || zero.Rows[0].Direction != "upstream" {
+		t.Fatalf("wrong exceptions with no upstream status: %+v", zero)
+	}
+	for _, path := range []string{upstream, upstream + "/export"} {
+		if resp := get(path + "?direction=invalid"); resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("invalid direction status for %s: %d", path, resp.StatusCode)
+		}
+	}
+	failures := getUpstream("?direction=upstream&limit=1&include_filters=1")
 	if len(failures.Rows) != 1 || failures.Rows[0].ID != "2" || failures.NextBefore != "2" || failures.Bytes == 0 || fmt.Sprint(failures.Statuses) != "[0 429]" || strings.Join(failures.Stages, ",") != "http_status,transport" {
 		t.Fatalf("wrong upstream log page: %+v", failures)
 	}
@@ -269,9 +300,13 @@ func TestLogExportAndAnonymousAnalysis(t *testing.T) {
 	if err := dec.Decode(&header); err != nil || header.Format != "ai-gateway-upstream-errors" || header.Version != 1 || len(header.SourceID) != 32 || header.SourceID == sourceID {
 		t.Fatalf("unexpected upstream manifest: %+v, %v", header, err)
 	}
-	for _, expectedID := range []string{"1", "2"} {
+	for _, expectedID := range []string{"1", "2", "3"} {
 		var row admin.ExportUpstreamErrorRecord
-		if err := dec.Decode(&row); err != nil || row.ID != expectedID || row.Summary == "" {
+		direction := "upstream"
+		if expectedID == "3" {
+			direction = "downstream"
+		}
+		if err := dec.Decode(&row); err != nil || row.ID != expectedID || row.Direction != direction || row.Summary == "" {
 			t.Fatalf("wrong upstream export row: %+v, %v", row, err)
 		}
 		if expectedID == "1" && (row.Detail != "diagnostic detail" || row.Body != "private test diagnostic" || !row.BodyTruncated || !row.Stream || row.UpstreamModel != "provider-model" || row.Host != "provider.invalid" || row.ContentType != "text/plain" || row.UpstreamProtocol != "chat") {
@@ -282,8 +317,19 @@ func TestLogExportAndAnonymousAnalysis(t *testing.T) {
 		End  bool `json:"end"`
 		Rows int  `json:"rows"`
 	}
-	if err := dec.Decode(&end); err != nil || !end.End || end.Rows != 2 || dec.Decode(&struct{}{}) != io.EOF {
+	if err := dec.Decode(&end); err != nil || !end.End || end.Rows != 3 || dec.Decode(&struct{}{}) != io.EOF {
 		t.Fatalf("wrong upstream export trailer: %+v, %v", end, err)
 	}
-
+	filteredExport := get(upstream + "/export?direction=downstream")
+	body, err := io.ReadAll(filteredExport.Body)
+	if err != nil || filteredExport.StatusCode != http.StatusOK || strings.Contains(string(body), rejectedSecret) || strings.Contains(string(body), "private-request-body") {
+		t.Fatalf("wrong filtered export status (%d) or unsafe content (%v)", filteredExport.StatusCode, err)
+	}
+	filteredDec := json.NewDecoder(strings.NewReader(string(body)))
+	filteredHeader := header
+	var filteredRow admin.ExportUpstreamErrorRecord
+	end.End, end.Rows = false, 0
+	if filteredDec.Decode(&filteredHeader) != nil || filteredHeader != header || filteredDec.Decode(&filteredRow) != nil || filteredRow.ID != "3" || filteredRow.Direction != "downstream" || filteredDec.Decode(&end) != nil || !end.End || end.Rows != 1 || filteredDec.Decode(&struct{}{}) != io.EOF {
+		t.Fatalf("wrong filtered export structure or rows")
+	}
 }

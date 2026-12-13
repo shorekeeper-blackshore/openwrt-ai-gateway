@@ -37,7 +37,7 @@ type Metrics interface {
 	Logs(ctx context.Context, query LogQuery) LogPage
 	ExportLogs(context.Context, func(string, []ExportLogRecord) error) error
 	UpstreamErrors(context.Context, UpstreamErrorQuery) (UpstreamErrorPage, error)
-	ExportUpstreamErrors(context.Context, func(string, []ExportUpstreamErrorRecord) error) error
+	ExportUpstreamErrors(context.Context, string, func(string, []ExportUpstreamErrorRecord) error) error
 	DeleteLogs(before time.Time) (int, error)
 	DeleteUsage() (int, error)
 	SetRetention(config.Retention) error

@@ -15,12 +15,12 @@ const pages = {
   keys: ['下游密钥', '管理客户端访问权限与模型白名单'],
   usage: ['用量统计', '按下游密钥和模型查看请求、Token 和缓存用量'],
   logs: ['请求日志', '查询请求记录'],
-  'upstream-errors': ['上游异常日志', '查询上游失败和响应详情'],
+  'upstream-errors': ['异常日志', '查询上游和下游失败详情'],
   'ip-access': ['IP 黑白名单', '管理全局下游 API 的来源 IP 访问限制'],
   settings: ['设置', '管理日志保留和数据清理']
 };
 const protocols = { chat:'OpenAI Chat', responses:'OpenAI Responses', anthropic:'Anthropic', gemini:'Gemini' };
-const initialLogView = () => ({key:'', model:'', channel:'', stage:'', upstreamStatus:'', limit:50,
+const initialLogView = () => ({key:'', model:'', channel:'', direction:'', stage:'', upstreamStatus:'', limit:50,
   cursors:[''], models:[], channels:[], stages:[], upstreamStatuses:[]});
 const state = { page:sessionStorage.getItem('admin-page') || 'dashboard', config:null, generation:0, period:'today', from:'', to:'',
   logs:initialLogView(), 'upstream-errors':initialLogView(),
@@ -1003,7 +1003,7 @@ async function logsPage(page, includeFilters=false) {
   const view = state[page];
   const query = new URLSearchParams({limit:view.limit});
   const params = {key_id:view.key, model:view.model, channel:view.channel, before:view.cursors.at(-1)};
-  if (exceptions) Object.assign(params, {stage:view.stage, upstream_status:view.upstreamStatus});
+  if (exceptions) Object.assign(params, {direction:view.direction, stage:view.stage, upstream_status:view.upstreamStatus});
   for (const [key,value] of Object.entries(params)) if (value) query.set(key,value);
   if (includeFilters) query.set('include_filters','1');
   const result = await api(`/${page}?${query}`);
@@ -1021,6 +1021,7 @@ async function logsPage(page, includeFilters=false) {
     keys:(state.config?.keys || []).map(k => [k.id,k.name || k.id]),
     models:choices(view.models),
     channels:choices(view.channels),
+    directions:exceptions,
     stages:exceptions ? choices(view.stages) : undefined,
     upstreamStatuses:exceptions ? view.upstreamStatuses.map(value => [String(value),upstreamStatusLabel(value)]) : undefined,
     onApply(filters) {
@@ -1348,7 +1349,7 @@ function settingsPage(){
       required: true, readOnly: r.size_managed,
       help: r.size_managed ? managedHint : sizeHint
     }),
-    field('upstream_error_log_max_bytes', '上游异常日志存储上限', r.upstream_error_log_max_bytes, {
+    field('upstream_error_log_max_bytes', '异常日志存储上限', r.upstream_error_log_max_bytes, {
       required: true, help: sizeHint
     })
   );
@@ -1390,8 +1391,8 @@ function settingsPage(){
   logActions.append(
     logExportControl('logs', '导出请求日志', buttonInNewTab),
     logAnalysisControl(false, '请求日志离线分析', buttonInNewTab),
-    logExportControl('upstream-errors', '导出上游异常日志', buttonInNewTab),
-    logAnalysisControl(true, '上游异常日志离线分析', buttonInNewTab)
+    logExportControl('upstream-errors', '导出异常日志', buttonInNewTab),
+    logAnalysisControl(true, '异常日志离线分析', buttonInNewTab)
   );
   tools.append(logActions);
   const wrap = el('div');

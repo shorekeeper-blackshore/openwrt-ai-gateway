@@ -5,7 +5,7 @@
   const exceptionFormat = 'ai-gateway-upstream-errors';
   const focusExceptions = new URLSearchParams(window.location.search).get('view') === 'upstream-errors';
   if (focusExceptions) {
-    const title = '上游异常日志离线分析';
+    const title = '异常日志离线分析';
     document.title = `AI 网关 · ${title}`;
     document.getElementById('analysis-title').textContent = title;
   }
@@ -14,7 +14,8 @@
   const decimal = /^(0|[1-9]\d{0,18})$/;
   const positiveID = /^[1-9]\d{0,19}$/;
   const tokenString = value => typeof value === 'string' && decimal.test(value);
-  const { token, percent, usageTable, logFilters, logPage, upstreamStatusLabel, hideBubble } = window.UsageDisplay;
+  const { token, percent, usageTable, logFilters, logPage, upstreamStatusLabel,
+    exceptionDirection, exceptionDirectionLabel, hideBubble } = window.UsageDisplay;
 
   async function* readLines(file, signal) {
     const reader = file.stream().getReader();
@@ -70,10 +71,11 @@
       'upstream_model', 'upstream_host', 'downstream_reasoning', 'upstream_reasoning'];
     if (!row || typeof row.id !== 'string' || !positiveID.test(row.id) || typeof row.time !== 'string' ||
         !/^\d{4}-\d{2}-\d{2}T/.test(row.time) || !Number.isFinite(Date.parse(row.time)) ||
+        (row.direction !== undefined && !['upstream', 'downstream'].includes(row.direction)) ||
         !textFields.every(key => row[key] === undefined || typeof row[key] === 'string') ||
         !['status', 'upstream_status', 'duration_ms'].every(key => row[key] === undefined || Number.isSafeInteger(row[key])) ||
         !['stream', 'upstream_body_truncated'].every(key => row[key] === undefined || typeof row[key] === 'boolean')) {
-      throw new Error('上游异常记录字段不完整或无效');
+      throw new Error('异常记录字段不完整或无效');
     }
   }
 
@@ -263,7 +265,7 @@
   let logs = [];
   let exceptions = [];
   const expandedUsage = {key: new Set(), model: new Set()};
-  const initialLogView = () => ({key: '', model: '', channel: '', status: '', stage: '', upstreamStatus: '', limit: 20, page: 1});
+  const initialLogView = () => ({key: '', model: '', channel: '', status: '', direction: '', stage: '', upstreamStatus: '', limit: 20, page: 1});
   const logViews = {requests: initialLogView(), exceptions: initialLogView()};
 
   function element(tag, text, className) {
@@ -391,21 +393,23 @@
 
   function exceptionSummary(entries) {
     const box = element('section', undefined, 'panel');
-    box.append(panelHeading('上游异常统计'), element('p', `异常总数 ${formatNumber(entries.length)}`));
+    box.append(panelHeading('异常统计'), element('p', `异常总数 ${formatNumber(entries.length)}`));
     if (!entries.length) return box;
     const dimensions = [
+      ['来源', exceptionDirectionLabel],
       ['渠道', row => row.channel || '（未记录渠道）'],
-      ['上游 HTTP 状态', row => upstreamStatusLabel(row.upstream_status)],
+      ['下游 HTTP 状态', row => row.status ? String(row.status) : '（未记录状态）'],
+      ['上游 HTTP 状态', row => exceptionDirection(row) === 'upstream' ? upstreamStatusLabel(row.upstream_status) : null],
       ['失败阶段', row => row.stage || '（未记录阶段）'],
     ];
     for (const [label, groupKey] of dimensions) {
       const groups = new Map();
       for (const {row} of entries) {
         const key = groupKey(row);
-        groups.set(key, (groups.get(key) || 0) + 1);
+        if (key !== null) groups.set(key, (groups.get(key) || 0) + 1);
       }
       const rows = [...groups].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'));
-      const {scroll, body} = makeTable(`按${label}统计上游异常`, [label, '异常数']);
+      const {scroll, body} = makeTable(`按${label}统计异常`, [label, '异常数']);
       for (const [key, count] of rows.slice(0, groupLimit)) {
         const tr = body.insertRow();
         tr.insertCell().textContent = key;
@@ -422,8 +426,9 @@
 
   function logSection(entries, isException = false) {
     const section = element('section', undefined, 'panel');
-    section.append(panelHeading(isException ? '上游异常日志' : '请求日志'));
+    section.append(panelHeading(isException ? '异常日志' : '请求日志'));
     const logView = isException ? logViews.exceptions : logViews.requests;
+    const recordDirection = ({row}) => exceptionDirection(row);
     const values = { key: new Map(), model: new Map(), channel: new Map(), status: new Map(),
       stage: new Map(), upstreamStatus: new Map() };
     const recordKey = ({keyID}) => optionValue(keyID);
@@ -439,7 +444,9 @@
       values.channel.set(recordChannel(record), row.channel || '（未记录渠道）');
       if (isException) {
         values.stage.set(recordStage(record), row.stage || '（未记录阶段）');
-        values.upstreamStatus.set(recordUpstreamStatus(record), upstreamStatusLabel(row.upstream_status));
+        if (recordDirection(record) === 'upstream') {
+          values.upstreamStatus.set(recordUpstreamStatus(record), upstreamStatusLabel(row.upstream_status));
+        }
       } else {
         values.status.set(recordStatus(record), row.status ? String(row.status) : '（未记录状态）');
       }
@@ -464,11 +471,12 @@
     }
 
     function applyFilters() {
-      const { key, model, channel, status, stage, upstreamStatus } = logView;
-      matches = key || model || channel || status || stage || upstreamStatus ? entries.filter(record =>
+      const { key, model, channel, status, direction, stage, upstreamStatus } = logView;
+      matches = key || model || channel || status || direction || stage || upstreamStatus ? entries.filter(record =>
         (!key || recordKey(record) === key) && (!model || recordModel(record) === model) &&
         (!channel || recordChannel(record) === channel) && (!status || recordStatus(record) === status) &&
-        (!stage || recordStage(record) === stage) && (!upstreamStatus || recordUpstreamStatus(record) === upstreamStatus)) : entries;
+        (!direction || recordDirection(record) === direction) && (!stage || recordStage(record) === stage) &&
+        (!upstreamStatus || (recordDirection(record) === 'upstream' && recordUpstreamStatus(record) === upstreamStatus))) : entries;
       renderPage();
     }
 
@@ -476,6 +484,7 @@
       keys: sortedOptions(values.key), models: sortedOptions(values.model), channels: sortedOptions(values.channel),
       ...logView,
       statuses: isException ? undefined : sortedOptions(values.status),
+      directions: isException,
       stages: isException ? sortedOptions(values.stage) : undefined,
       upstreamStatuses: isException ? sortedOptions(values.upstreamStatus) : undefined,
       onApply: filters => { Object.assign(logView, filters, {page: 1}); applyFilters(); },
@@ -534,7 +543,7 @@
     analysis = result;
     if (newLogs.length) logs = logs.concat(newLogs).sort((a, b) => b.time - a.time);
     if (newExceptions.length) exceptions = exceptions.concat(newExceptions).sort((a, b) => b.time - a.time);
-    const message = `本次导入 ${imported} 个文件，累计 ${formatNumber(result.total.requests)} 条请求、${formatNumber(exceptions.length)} 条上游异常。`;
+    const message = `本次导入 ${imported} 个文件，累计 ${formatNumber(result.total.requests)} 条请求、${formatNumber(exceptions.length)} 条异常。`;
     setStatus(failed ? `${message} 已跳过 ${failed} 个无效或无法读取的文件。` : message, failed > 0);
     hideBubble();
     results.replaceChildren();

@@ -58,6 +58,29 @@ func TestConvertRequestAllPairs(t *testing.T) {
 	}
 }
 
+func TestAnthropicNativeOptionsOnlyPassThroughNatively(t *testing.T) {
+	base := `{"messages":[{"role":"user","content":"hello"}],"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"output_config":{"effort":"medium"}`
+	body := []byte(base + `,"context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]},"mcp_servers":[{"name":"lookup","type":"url","url":"https://example.test/mcp"}],"container":"session","betas":["test-beta"]}`)
+	for _, target := range protocols {
+		t.Run(string(target), func(t *testing.T) {
+			got, err := ConvertRequest(AnthropicMessages, target, body, RequestOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := body
+			if target != AnthropicMessages {
+				want, err = ConvertRequest(AnthropicMessages, target, []byte(base+`}`), RequestOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatalf("got %s, want %s", got, want)
+			}
+		})
+	}
+}
+
 func TestResponsesParallelToolHistory(t *testing.T) {
 	body := []byte(`{"input":[{"role":"user","content":"both"},{"type":"function_call","call_id":"call_a","name":"lookup","arguments":"{}"},{"type":"function_call","call_id":"call_b","name":"lookup","arguments":"{}"},{"type":"function_call_output","call_id":"call_a","output":"a"},{"type":"function_call_output","call_id":"call_b","output":"b"}]}`)
 	for _, target := range []Protocol{Chat, Anthropic, Gemini} {

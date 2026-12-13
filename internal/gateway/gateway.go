@@ -39,17 +39,18 @@ type Record struct {
 }
 
 type Handler struct {
-	store         *config.Store
-	record        func(Record) error
-	slotMu        sync.Mutex
-	inFlight      int
-	transportMu   sync.Mutex
-	transports    map[string]*http.Transport
-	usage         func(string) (int64, error)
-	quotaMu       sync.Mutex
-	quotaInFlight map[string]bool
-	signatures    *protocol.SignatureCache
-	circuits      circuitBook
+	store                 *config.Store
+	record                func(Record) error
+	recordRejectedRequest func(Record) error
+	slotMu                sync.Mutex
+	inFlight              int
+	transportMu           sync.Mutex
+	transports            map[string]*http.Transport
+	usage                 func(string) (int64, error)
+	quotaMu               sync.Mutex
+	quotaInFlight         map[string]bool
+	signatures            *protocol.SignatureCache
+	circuits              circuitBook
 }
 
 func New(store *config.Store, record func(Record) error, usage ...func(string) (int64, error)) *Handler {
@@ -58,6 +59,11 @@ func New(store *config.Store, record func(Record) error, usage ...func(string) (
 		h.usage = usage[0]
 	}
 	return h
+}
+
+// SetRejectedRequestRecorder installs an exception-only recorder before serving requests.
+func (h *Handler) SetRejectedRequestRecorder(record func(Record) error) {
+	h.recordRejectedRequest = record
 }
 
 func (h *Handler) acquireSlot() bool {
@@ -217,18 +223,35 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ip = r.RemoteAddr
 	}
 	peer, _ := netip.ParseAddr(ip)
+	start := time.Now()
+	var key config.Key
+	rejectEarly := func(code int, stage, message string) {
+		if h.recordRejectedRequest == nil || r.Context().Err() != nil {
+			fail(code, message)
+			return
+		}
+		id := requestID()
+		w.Header().Set("X-Request-ID", id)
+		fail(code, message)
+		if err := h.recordRejectedRequest(Record{
+			Time: start, IP: ip, KeyID: key.ID, KeyName: key.Name, Protocol: string(p),
+			Status: code, Duration: time.Since(start), RequestID: id,
+			UpstreamFailure: downstreamFailure(stage, message, stream),
+		}); err != nil {
+			log.Printf("request exception: %v", err)
+		}
+	}
 	snapshot, globalAllowedIP := h.store.DownstreamSnapshot(peer)
 	token := credential(r, p)
 	if len(token) > 512 || (!strings.HasPrefix(token, "sk-") && !strings.HasPrefix(token, "aigw_")) {
 		if !globalAllowedIP {
-			fail(http.StatusForbidden, "IP address is not allowed")
+			rejectEarly(http.StatusForbidden, "ip_access", "IP address is not allowed")
 		} else {
-			fail(401, "Invalid API key")
+			rejectEarly(401, "auth", "Invalid API key")
 		}
 		return
 	}
 	digest := config.Digest(token)
-	var key config.Key
 	for _, candidate := range snapshot.Keys {
 		if candidate.Enabled && !candidate.Deleted && candidate.Digest == digest {
 			key = candidate
@@ -237,9 +260,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if key.ID == "" {
 		if !globalAllowedIP {
-			fail(http.StatusForbidden, "IP address is not allowed")
+			rejectEarly(http.StatusForbidden, "ip_access", "IP address is not allowed")
 		} else {
-			fail(401, "Invalid API key")
+			rejectEarly(401, "auth", "Invalid API key")
 		}
 		return
 	}
@@ -248,12 +271,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		allowedIP = key.IPAccess.Allows(peer)
 	}
 	if !allowedIP {
-		fail(http.StatusForbidden, "IP address is not allowed")
+		rejectEarly(http.StatusForbidden, "ip_access", "IP address is not allowed")
 		return
 	}
-	start := time.Now()
+	start = time.Now()
 	if key.ExpiresAt != nil && !start.Before(*key.ExpiresAt) {
-		fail(401, "API key has expired")
+		rejectEarly(401, "auth", "API key has expired")
 		return
 	}
 	quotaSlot := false
@@ -263,6 +286,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	known := false
 	var upstreamStatus int
 	var upstreamFailure *UpstreamFailure
+	captureDownstream := func(stage, summary string) {
+		if r.Context().Err() == nil {
+			upstreamFailure = downstreamFailure(stage, summary, stream)
+		}
+	}
+	rejectDownstream := func(code int, stage, message string) {
+		captureDownstream(stage, message)
+		fail(code, message)
+	}
 	id := requestID()
 	w.Header().Set("X-Request-ID", id)
 	failUpstream := func(message string) {
@@ -277,6 +309,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if h.record == nil {
 			return
+		}
+		if upstreamFailure != nil && upstreamFailure.Direction == downstreamDirection {
+			// An unknown model can contain arbitrary request data. Keep only configured IDs.
+			registeredModel := false
+			for _, candidate := range snapshot.Models {
+				if candidate.ID == model {
+					registeredModel = true
+					break
+				}
+			}
+			if !registeredModel {
+				model = ""
+			}
 		}
 		if err := h.record(Record{
 			Time: start, IP: ip, KeyID: key.ID, KeyName: key.Name, Model: model, Protocol: string(p),
@@ -301,12 +346,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if list {
 		status = 200
 		if !writeModels(w, p, snapshot, allowed, model) {
-			fail(404, "Model not found")
+			rejectDownstream(404, "model_access", "Model not found")
 		}
 		return
 	}
 	if !h.acquireSlot() {
-		fail(429, "Too many concurrent gateway requests")
+		rejectDownstream(429, "concurrency", "Too many concurrent gateway requests")
 		return
 	}
 	defer h.releaseSlot()
@@ -314,14 +359,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			fail(413, "Request exceeds the size limit")
+			rejectDownstream(413, "request_body", "Request exceeds the size limit")
 		} else {
+			if !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, context.Canceled) {
+				captureDownstream("request_body", "Cannot read request")
+			}
 			fail(400, "Cannot read request")
 		}
 		return
 	}
 	info, err := protocol.InspectRequest(p, b)
 	if err != nil {
+		captureDownstream("request_validation", "Invalid request payload")
 		fail(400, err.Error())
 		return
 	}
@@ -332,7 +381,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(model) > 128 {
 		model = ""
-		fail(400, "Model is missing or invalid")
+		rejectDownstream(400, "request_validation", "Model is missing or invalid")
 		return
 	}
 	var route config.Model
@@ -343,26 +392,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if route.ID == "" {
-		fail(403, "Model is unavailable for this API key")
+		rejectDownstream(403, "model_access", "Model is unavailable for this API key")
 		return
 	}
 	if key.TokenLimit > 0 {
 		if h.usage == nil {
-			fail(503, "API key quota is temporarily unavailable")
+			rejectDownstream(503, "quota", "API key quota is temporarily unavailable")
 			return
 		}
 		if !h.acquireQuotaSlot(key.ID) {
-			fail(429, "Another request is using this API key quota")
+			rejectDownstream(429, "quota", "Another request is using this API key quota")
 			return
 		}
 		quotaSlot = true
 		used, err := h.usage(key.ID)
 		if err != nil {
-			fail(503, "API key quota is temporarily unavailable")
+			rejectDownstream(503, "quota", "API key quota is temporarily unavailable")
 			return
 		}
 		if used >= key.TokenLimit {
-			fail(429, "API key token quota exhausted")
+			rejectDownstream(429, "quota", "API key token quota exhausted")
 			return
 		}
 	}
@@ -375,7 +424,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			h.circuits.track(blocked, "")
 			channel = blocked.Channel
-			failAPI(&protocol.APIError{Status: http.StatusServiceUnavailable, Code: "circuit_open", Message: "Upstream circuit is open and no eligible fallback is available"})
+			const message = "Upstream circuit is open and no eligible fallback is available"
+			if r.Context().Err() == nil {
+				upstreamFailure = &UpstreamFailure{Stage: "circuit_open", Summary: message, Stream: stream}
+			}
+			failAPI(&protocol.APIError{Status: http.StatusServiceUnavailable, Code: "circuit_open", Message: message})
 			return
 		}
 		h.circuits.track(blocked, route.ID)
@@ -437,7 +490,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, cap := range required {
 			if !capabilities[cap] {
-				fail(400, "Model does not expose capability: "+cap)
+				rejectDownstream(400, "capability", "Model does not expose capability: "+cap)
 				return
 			}
 		}
@@ -451,6 +504,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		OnReasoningMapped: func(diag protocol.ReasoningBudgetDiagnostic) { reasoningBudget = diag },
 	})
 	if err != nil {
+		captureDownstream("request_conversion", "Request could not be converted for the upstream protocol")
 		var apiErr *protocol.APIError
 		if errors.As(err, &apiErr) {
 			failAPI(apiErr)

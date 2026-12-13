@@ -170,6 +170,7 @@ func serve(args []string) error {
 		return err
 	}
 	handler := gateway.New(store, metrics.record, ledger.LifetimeTokens)
+	handler.SetRejectedRequestRecorder(metrics.recordRejectedRequest)
 	circuitPath := filepath.Join(*dir, "circuit-history.json")
 	if err := handler.LoadCircuitHistory(circuitPath); err != nil {
 		log.Printf("load circuit history: %v", err)
