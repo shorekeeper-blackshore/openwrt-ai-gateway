@@ -35,6 +35,18 @@ func InspectRequest(p Protocol, body []byte) (RequestInfo, error) {
 		return RequestInfo{}, invalid("invalid JSON request: " + err.Error())
 	}
 	info, err := inspect(p, root)
+	var maxOutput any
+	switch p {
+	case OpenAIChat:
+		maxOutput = first(root["max_completion_tokens"], root["max_tokens"])
+	case OpenAIResponses:
+		maxOutput = root["max_output_tokens"]
+	case AnthropicMessages:
+		maxOutput = root["max_tokens"]
+	case Gemini:
+		maxOutput = obj(root["generationConfig"])["maxOutputTokens"]
+	}
+	info.maxOutputTokens, _ = exactPositiveInt(maxOutput)
 	if err == nil && (p == Gemini || p == AnthropicMessages) {
 		if reasoning, reasoningErr := parseReasoning(p, root); reasoningErr == nil {
 			if reasoning.auto {

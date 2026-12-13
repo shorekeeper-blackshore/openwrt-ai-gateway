@@ -34,6 +34,16 @@ func (m *metrics) record(r gateway.Record) error {
 	return m.ledger.AddWithUpstreamError(toMeterEntry(r), toMeterFailure(r.UpstreamFailure))
 }
 
+func (m *metrics) reserveQuota(keyID string, limit, estimate int64) (func(gateway.Record) error, error) {
+	settle, err := m.ledger.ReserveQuota(keyID, limit, estimate)
+	if settle == nil || err != nil {
+		return nil, err
+	}
+	return func(r gateway.Record) error {
+		return settle(toMeterEntry(r), toMeterFailure(r.UpstreamFailure))
+	}, nil
+}
+
 func (m *metrics) recordRejectedRequest(r gateway.Record) error {
 	return m.ledger.AddRejectedRequest(toMeterEntry(r), *toMeterFailure(r.UpstreamFailure))
 }

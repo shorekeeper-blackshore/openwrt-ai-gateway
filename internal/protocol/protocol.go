@@ -39,6 +39,21 @@ type RequestInfo struct {
 	RequiredCapabilities []string
 	Reasoning            string
 	ReasoningBudget      ReasoningBudgetDiagnostic
+	maxOutputTokens      int64
+}
+
+// QuotaEstimate is an admission estimate, not a provider token count.
+func (i RequestInfo) QuotaEstimate(bodyBytes int) int64 {
+	const maxTokens = int64(^uint64(0) >> 1)
+	input := (int64(bodyBytes) + 2) / 3
+	output := i.maxOutputTokens
+	if output == 0 {
+		output = 1024
+	}
+	if output > maxTokens-input {
+		return maxTokens
+	}
+	return input + output
 }
 
 type RequestOptions struct {

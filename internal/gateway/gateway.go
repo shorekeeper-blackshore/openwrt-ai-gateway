@@ -46,17 +46,15 @@ type Handler struct {
 	inFlight              int
 	transportMu           sync.Mutex
 	transports            map[string]*http.Transport
-	usage                 func(string) (int64, error)
-	quotaMu               sync.Mutex
-	quotaInFlight         map[string]bool
+	reserveQuota          func(string, int64, int64) (func(Record) error, error)
 	signatures            *protocol.SignatureCache
 	circuits              circuitBook
 }
 
-func New(store *config.Store, record func(Record) error, usage ...func(string) (int64, error)) *Handler {
-	h := &Handler{store: store, record: record, transports: make(map[string]*http.Transport), quotaInFlight: make(map[string]bool), signatures: protocol.NewSignatureCache(4096, 30*time.Minute)}
-	if len(usage) > 0 {
-		h.usage = usage[0]
+func New(store *config.Store, record func(Record) error, quota ...func(string, int64, int64) (func(Record) error, error)) *Handler {
+	h := &Handler{store: store, record: record, transports: make(map[string]*http.Transport), signatures: protocol.NewSignatureCache(4096, 30*time.Minute)}
+	if len(quota) > 0 {
+		h.reserveQuota = quota[0]
 	}
 	return h
 }
@@ -81,22 +79,6 @@ func (h *Handler) releaseSlot() {
 	h.slotMu.Lock()
 	h.inFlight--
 	h.slotMu.Unlock()
-}
-
-func (h *Handler) acquireQuotaSlot(keyID string) bool {
-	h.quotaMu.Lock()
-	defer h.quotaMu.Unlock()
-	if h.quotaInFlight[keyID] {
-		return false
-	}
-	h.quotaInFlight[keyID] = true
-	return true
-}
-
-func (h *Handler) releaseQuotaSlot(keyID string) {
-	h.quotaMu.Lock()
-	delete(h.quotaInFlight, keyID)
-	h.quotaMu.Unlock()
 }
 
 func (h *Handler) client(proxy string) *http.Client {
@@ -279,7 +261,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rejectEarly(401, "auth", "API key has expired")
 		return
 	}
-	quotaSlot := false
+	record := h.record
 	var usage protocol.Usage
 	var downstreamReasoning, upstreamReasoning, channel string
 	var reasoningBudget protocol.ReasoningBudgetDiagnostic
@@ -304,10 +286,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(protocol.FormatError(p, &protocol.APIError{Status: status, Code: "upstream_error", Message: message}))
 	}
 	defer func() {
-		if quotaSlot {
-			defer h.releaseQuotaSlot(key.ID)
-		}
-		if h.record == nil {
+		if record == nil {
 			return
 		}
 		if upstreamFailure != nil && upstreamFailure.Direction == downstreamDirection {
@@ -323,7 +302,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				model = ""
 			}
 		}
-		if err := h.record(Record{
+		if err := record(Record{
 			Time: start, IP: ip, KeyID: key.ID, KeyName: key.Name, Model: model, Protocol: string(p),
 			Channel: channel, CachedInputTokens: usage.ReportedCachedInput(),
 			DownstreamReasoning: downstreamReasoning, UpstreamReasoning: upstreamReasoning,
@@ -396,24 +375,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if key.TokenLimit > 0 {
-		if h.usage == nil {
+		if h.reserveQuota == nil {
 			rejectDownstream(503, "quota", "API key quota is temporarily unavailable")
 			return
 		}
-		if !h.acquireQuotaSlot(key.ID) {
-			rejectDownstream(429, "quota", "Another request is using this API key quota")
-			return
-		}
-		quotaSlot = true
-		used, err := h.usage(key.ID)
+		settle, err := h.reserveQuota(key.ID, key.TokenLimit, info.QuotaEstimate(len(b)))
 		if err != nil {
 			rejectDownstream(503, "quota", "API key quota is temporarily unavailable")
 			return
 		}
-		if used >= key.TokenLimit {
-			rejectDownstream(429, "quota", "API key token quota exhausted")
+		if settle == nil {
+			rejectDownstream(429, "quota", "Insufficient API key token quota for this request")
 			return
 		}
+		record = settle
 	}
 	primary := route
 	c, _ := routeChannel(snapshot, route.ChannelID)

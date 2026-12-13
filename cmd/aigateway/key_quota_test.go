@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,7 +15,9 @@ import (
 
 	"aigateway/internal/admin"
 	"aigateway/internal/config"
+	"aigateway/internal/gateway"
 	"aigateway/internal/meter"
+	"aigateway/internal/protocol"
 )
 
 func TestKeyQuotaReset(t *testing.T) {
@@ -150,4 +154,101 @@ func TestKeyQuotaReset(t *testing.T) {
 	add(reopened, id, 3)
 	checkQuota(id, 3)
 	checkConfigQuota("3")
+}
+
+func TestLimitedKeyConcurrentReservations(t *testing.T) {
+	const token = "aigw_quota_concurrency_test"
+	const body = `{"model":"public","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`
+	info, err := protocol.InspectRequest(protocol.AnthropicMessages, []byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	estimate := info.QuotaEstimate(len(body))
+	arrived := make(chan struct{}, 4)
+	permits := make(chan struct{}, 4)
+	upstreamDone := make(chan struct{}, 4)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() { upstreamDone <- struct{}{} }()
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			return
+		}
+		arrived <- struct{}{}
+		select {
+		case <-permits:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"type":"message_start","message":{"usage":{"input_tokens":2}}}`+"\n\n"+
+			`data: {"type":"message_delta","usage":{"output_tokens":2},"delta":{"stop_reason":"end_turn"}}`+"\n\n"+
+			`data: {"type":"message_stop"}`+"\n\n")
+	}))
+	defer func() {
+		close(permits)
+		upstream.Close()
+	}()
+	dir := t.TempDir()
+	store, err := config.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Update(func(d *config.Data) error {
+		d.Channels = []config.Channel{{ID: "local", Name: "Local", Protocol: "anthropic", BaseURL: upstream.URL}}
+		d.Models = []config.Model{{ID: "public", ChannelID: "local", UpstreamModel: "upstream", Enabled: true}}
+		d.Keys = []config.Key{{ID: "limited", Name: "Limited", Models: []string{"public"}, Digest: config.Digest(token), Enabled: true, TokenLimit: 2 * estimate}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := meter.OpenLedger(filepath.Join(dir, "meter.db"), time.UTC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close()
+	m := newMetrics(ledger, store)
+	h := gateway.New(store, m.record, m.reserveQuota)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	call := func(ctx context.Context) int {
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/messages", strings.NewReader(body))
+		req.Header.Set("x-api-key", token)
+		resp := httptest.NewRecorder()
+		h.ServeHTTP(resp, req)
+		return resp.Code
+	}
+	done := make(chan int, 2)
+	go func() { done <- call(ctx) }()
+	canceled, cancelRequest := context.WithCancel(ctx)
+	defer cancelRequest()
+	go func() { done <- call(canceled) }()
+	for range 2 {
+		select {
+		case <-arrived:
+		case status := <-done:
+			t.Fatalf("request completed before both reached upstream: %d", status)
+		case <-ctx.Done():
+			t.Fatal("both requests did not reach upstream")
+		}
+	}
+	if status := call(ctx); status != http.StatusTooManyRequests {
+		t.Fatalf("third request with no available quota = %d", status)
+	}
+	cancelRequest()
+	<-done
+	select {
+	case <-upstreamDone:
+	case <-ctx.Done():
+		t.Fatal("upstream did not observe cancellation")
+	}
+	permits <- struct{}{}
+	if status := <-done; status != http.StatusOK {
+		t.Fatalf("first request = %d", status)
+	}
+	permits <- struct{}{}
+	if status := call(ctx); status != http.StatusOK {
+		t.Fatalf("request after settlement = %d", status)
+	}
+	if used, err := ledger.LifetimeTokens("limited"); err != nil || used != 8 {
+		t.Fatalf("settled usage = %d, %v; want 8", used, err)
+	}
 }

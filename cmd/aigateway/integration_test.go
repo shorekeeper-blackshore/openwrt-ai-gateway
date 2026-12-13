@@ -178,7 +178,7 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 	if err = json.Unmarshal(raw, &key); err != nil || !strings.HasPrefix(key["key"], "sk-") {
 		t.Fatalf("invalid key creation: %v", err)
 	}
-	api := gateway.New(store, metrics.record, ledger.LifetimeTokens)
+	api := gateway.New(store, metrics.record, metrics.reserveQuota)
 	req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"demo","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
 	req.Header.Set("x-api-key", key["key"])
 	rec := httptest.NewRecorder()

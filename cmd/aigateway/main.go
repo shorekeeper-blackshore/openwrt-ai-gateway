@@ -169,7 +169,7 @@ func serve(args []string) error {
 	if err = metrics.SetRetention(store.Snapshot().Retention); err != nil {
 		return err
 	}
-	handler := gateway.New(store, metrics.record, ledger.LifetimeTokens)
+	handler := gateway.New(store, metrics.record, metrics.reserveQuota)
 	handler.SetRejectedRequestRecorder(metrics.recordRejectedRequest)
 	circuitPath := filepath.Join(*dir, "circuit-history.json")
 	if err := handler.LoadCircuitHistory(circuitPath); err != nil {

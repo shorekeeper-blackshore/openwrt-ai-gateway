@@ -105,10 +105,12 @@ type Policy struct {
 // Ledger is a transactional BoltDB-backed meter. Multiple Ledger instances
 // must not open the same path concurrently (BoltDB enforces this at the file level).
 type Ledger struct {
-	mu     sync.Mutex
-	db     *bolt.DB
-	loc    *time.Location
-	policy Policy
+	mu               sync.Mutex
+	db               *bolt.DB
+	loc              *time.Location
+	policy           Policy
+	reserved         map[string]int64
+	quotaWriteFailed error
 }
 
 const ledgerHistoryDays = 400
@@ -363,6 +365,65 @@ func (l *Ledger) Add(e Entry) error {
 func (l *Ledger) AddWithUpstreamError(e Entry, failure *UpstreamFailure) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	err := l.addLocked(e, failure)
+	if err != nil && e.UsageKnown {
+		l.quotaWriteFailed = err
+	}
+	return err
+}
+
+// ReserveQuota holds an estimate for a live request. A nil settlement and no
+// error means the estimate does not fit. Holds are process-local because the
+// ledger has one owner and requests do not survive a process restart.
+func (l *Ledger) ReserveQuota(keyID string, limit, estimate int64) (func(Entry, *UpstreamFailure) error, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.db == nil {
+		return nil, errors.New("meter: ledger closed")
+	}
+	if l.quotaWriteFailed != nil {
+		return nil, l.quotaWriteFailed
+	}
+	if limit <= 0 || estimate <= 0 {
+		return nil, errors.New("meter: invalid quota reservation")
+	}
+	var used int64
+	if err := l.db.View(func(tx *bolt.Tx) error {
+		var err error
+		used, err = readLifetimeTokens(tx.Bucket(ledgerLifetime), aggregateKey("", keyID))
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	if estimate > limit-used || l.reserved[keyID] > limit-used-estimate {
+		return nil, nil
+	}
+	if l.reserved == nil {
+		l.reserved = make(map[string]int64)
+	}
+	l.reserved[keyID] += estimate
+	settled := false
+	return func(e Entry, failure *UpstreamFailure) error {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if settled || e.KeyID != keyID {
+			return errors.New("meter: invalid quota settlement")
+		}
+		settled = true
+		err := l.addLocked(e, failure)
+		if err != nil && e.UsageKnown {
+			l.quotaWriteFailed = err
+		}
+		if l.reserved[keyID] == estimate {
+			delete(l.reserved, keyID)
+		} else {
+			l.reserved[keyID] -= estimate
+		}
+		return err
+	}, nil
+}
+
+func (l *Ledger) addLocked(e Entry, failure *UpstreamFailure) error {
 	if l.db == nil {
 		return errors.New("meter: ledger closed")
 	}
