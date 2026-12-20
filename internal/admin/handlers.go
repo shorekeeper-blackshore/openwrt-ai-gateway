@@ -187,6 +187,12 @@ func (s *Server) key(w http.ResponseWriter, r *http.Request, p string) {
 			}
 			return errors.New("not found")
 		})
+		if e == nil {
+			if vault := s.secretVault.Load(); vault != nil {
+				// The key is already revoked. Periodic pruning also covers failed or late writes.
+				_ = vault.Delete(id, "")
+			}
+		}
 		s.storeResult(w, e)
 		return
 	}

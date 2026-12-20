@@ -9,7 +9,7 @@
   <link rel="stylesheet" href="/style.css?v=circuit-breaker">
   <link rel="stylesheet" href="/usage-shared.css?v=upstream-errors">
   <script src="/usage-shared.js?v=exception-direction" defer></script>
-  <script src="/app.js?v=exception-direction" defer></script>
+  <script src="/app.js?v=secret-vault" defer></script>
 </head>
 <body>
   <section id="login" class="login-screen" aria-labelledby="login-title" hidden>
@@ -41,6 +41,7 @@
           <button type="button" data-page="circuit-breaker">渠道熔断</button>
           <button type="button" data-page="reasoning">思考等级映射</button>
           <button type="button" data-page="keys">下游密钥</button>
+          <button type="button" data-page="secret-vault">会话密钥保险库</button>
           <button type="button" data-page="usage">用量统计</button>
           <button type="button" data-page="logs">请求日志</button>
           <button type="button" data-page="upstream-errors">异常日志</button>

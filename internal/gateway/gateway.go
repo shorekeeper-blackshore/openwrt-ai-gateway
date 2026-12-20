@@ -17,6 +17,7 @@ import (
 
 	"aigateway/internal/config"
 	"aigateway/internal/protocol"
+	"aigateway/internal/secret"
 )
 
 const maxRequest = 8 << 20
@@ -49,6 +50,7 @@ type Handler struct {
 	reserveQuota          func(string, int64, int64) (func(Record) error, error)
 	signatures            *protocol.SignatureCache
 	circuits              circuitBook
+	vault                 *secret.Vault
 }
 
 func New(store *config.Store, record func(Record) error, quota ...func(string, int64, int64) (func(Record) error, error)) *Handler {
@@ -334,6 +336,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer h.releaseSlot()
+	protected, protectDiagnostics := h.secretPolicy(key)
 	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequest))
 	if err != nil {
 		var maxErr *http.MaxBytesError
@@ -350,7 +353,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	info, err := protocol.InspectRequest(p, b)
 	if err != nil {
 		captureDownstream("request_validation", "Invalid request payload")
-		fail(400, err.Error())
+		if protected != nil {
+			fail(400, "Invalid request payload")
+		} else {
+			fail(400, err.Error())
+		}
 		return
 	}
 	downstreamReasoning = info.Reasoning
@@ -390,6 +397,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		record = settle
 	}
+
 	primary := route
 	c, _ := routeChannel(snapshot, route.ChannelID)
 	attempt, blocked := h.circuits.admit(c.ID, time.Now())
@@ -423,6 +431,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var upstreamHost string
 	var redact *strings.Replacer
 	captureFailure := func(stage, summary string, cause error, raw []byte, incomplete bool) {
+		if protectDiagnostics {
+			upstreamFailure = &UpstreamFailure{Stage: stage, Summary: summary, Protocol: string(upstream), Host: upstreamHost, Stream: stream}
+			return
+		}
 		if redact == nil {
 			redact = diagnosticRedactor(token, c.APIKey, c.BaseURL, c.ProxyURL)
 		}
@@ -470,14 +482,28 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	original := b
+	redacted := false
+	if protected != nil {
+		var redactErr error
+		b, redactErr = protected.redactPayload(p, b)
+		redacted = redactErr == nil && len(protected.allowed) > 0
+	}
 	scope := key.Digest + "\x00" + c.ID + "\x00" + route.ID + "\x00" + route.UpstreamModel
-	b, err = protocol.ConvertRequest(p, upstream, b, protocol.RequestOptions{
+	options := protocol.RequestOptions{
 		Model: route.UpstreamModel, Stream: &stream,
 		GeminiSignature:   func(id string) string { return h.signatures.Get(scope, id) },
 		ReasoningMappings: snapshot.ReasoningMappings,
 		ReasoningBudget:   snapshot.ReasoningBudget,
 		OnReasoningMapped: func(diag protocol.ReasoningBudgetDiagnostic) { reasoningBudget = diag },
-	})
+	}
+	b, err = protocol.ConvertRequest(p, upstream, b, options)
+	if err != nil && redacted {
+		// Retry local conversion only. No request has been sent upstream yet.
+		clear(protected.allowed)
+		reasoningBudget = info.ReasoningBudget
+		b, err = protocol.ConvertRequest(p, upstream, original, options)
+	}
 	if err != nil {
 		captureDownstream("request_conversion", "Request could not be converted for the upstream protocol")
 		var apiErr *protocol.APIError
@@ -532,6 +558,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			req.Header.Set("x-goog-api-key", c.APIKey)
 		}
 	}
+	if protected != nil {
+		protected.touchReferences(h.store)
+	}
 	stopHeaders := watchdog(upstreamHeadersLimit, func() { abort(errUpstreamHeaders) })
 	resp, err = h.client(c.ProxyURL).Do(req)
 	stopHeaders()
@@ -564,6 +593,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	responseOptions := protocol.ResponseOptions{
 		Signatures: h.signatures, Scope: scope,
 		ObserveReasoning: func(level string) { upstreamReasoning = level },
+	}
+	if protected != nil && len(protected.allowed) > 0 {
+		responseOptions.RestoreText = protected.restorer(h.store)
 	}
 	if stream {
 		if !strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
@@ -639,6 +671,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		rejectUpstream("response", message, err, raw, false)
 		return
+	}
+	if responseOptions.RestoreText != nil {
+		converted, err = restoreSecretResponse(p, converted, responseOptions.RestoreText)
+		if err != nil || len(converted) > maxResponse {
+			rejectUpstream("response", "Protected response exceeds limits or is invalid", nil, nil, false)
+			return
+		}
 	}
 	usage = u
 	circuitSuccess = true

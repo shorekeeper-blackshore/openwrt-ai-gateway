@@ -22,6 +22,7 @@ import (
 	"aigateway/internal/config"
 	"aigateway/internal/gateway"
 	"aigateway/internal/meter"
+	"aigateway/internal/secret"
 )
 
 func main() {
@@ -169,14 +170,34 @@ func serve(args []string) error {
 	if err = metrics.SetRetention(store.Snapshot().Retention); err != nil {
 		return err
 	}
+	vault, err := secret.Open(filepath.Join(*dir, "conversation-secrets"))
+	if err != nil {
+		return fmt.Errorf("open conversation secret vault: %w", err)
+	}
+	defer vault.Close()
+	pruneSecrets := func() {
+		keys := map[string]bool{}
+		for _, k := range store.Snapshot().Keys {
+			if !k.Deleted {
+				keys[k.ID] = true
+			}
+		}
+		if err := vault.Prune(keys); err != nil {
+			log.Print("conversation secret cleanup failed")
+		}
+	}
+	pruneSecrets()
 	handler := gateway.New(store, metrics.record, metrics.reserveQuota)
+	handler.SetSecretVault(vault)
 	handler.SetRejectedRequestRecorder(metrics.recordRejectedRequest)
 	circuitPath := filepath.Join(*dir, "circuit-history.json")
 	if err := handler.LoadCircuitHistory(circuitPath); err != nil {
 		log.Printf("load circuit history: %v", err)
 	}
 	api := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 7 * time.Minute, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 32 << 10}
-	management := &http.Server{Handler: admin.New(store, *passwordFile, loc, metrics, handler), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 32 << 10}
+	managementHandler := admin.New(store, *passwordFile, loc, metrics, handler).(*admin.Server)
+	managementHandler.SetSecretVault(vault)
+	management := &http.Server{Handler: managementHandler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 45 * time.Second, MaxHeaderBytes: 32 << 10}
 	apiListener, err := net.Listen("tcp", *apiAddr)
 	if err != nil {
 		return fmt.Errorf("API listener: %w", err)
@@ -215,6 +236,7 @@ func serve(args []string) error {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				pruneSecrets()
 				if err := metrics.prune(); err != nil {
 					log.Printf("retention: %v", err)
 				}

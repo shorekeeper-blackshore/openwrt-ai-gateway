@@ -13,6 +13,7 @@ const pages = {
   reasoning: ['思考等级映射', '配置跨协议思考等级映射和思考预算转换'],
   'circuit-breaker': ['渠道熔断', '配置上游渠道熔断与模型兜底，查看熔断历史'],
   keys: ['下游密钥', '管理客户端访问权限与模型白名单'],
+  'secret-vault': ['会话密钥保险库', '管理会话密钥保护、保留期限与占位符记录'],
   usage: ['用量统计', '按下游密钥和模型查看请求、Token 和缓存用量'],
   logs: ['请求日志', '查询请求记录'],
   'upstream-errors': ['异常日志', '查询上游和下游失败详情'],
@@ -1510,6 +1511,120 @@ function circuitBreakerPage({policy, history}) {
   return view;
 }
 
+function secretVaultPage(settings, keys) {
+  const view = el('div');
+  const current = () => view.isConnected;
+  const globalPanel = panel('全局设置');
+  const globalForm = el('form');
+  const toggle = field('vault-enabled','启用会话密钥保险库',settings.enabled,{type:'checkbox'});
+  const days = field('vault-days','保留天数',settings.days,{type:'number',min:1,required:true});
+  days.querySelector('input').max = '3650';
+  const globalSave = el('button','保存全局设置','primary');
+  globalSave.type = 'submit';
+  globalForm.append(toggle,days,el('p','全局关闭时，即使某个 Key 设为开启，保险库也不会为其生效。','muted'),globalSave);
+  globalPanel.append(globalForm);
+
+  const entriesPanel = panel('按下游 Key 查看记录');
+  const selector = field('vault-key','下游 Key','',{options:[['','请选择下游 Key'], ...keys.map(key => [key.id,`${key.name || key.id} (${key.id})`])]});
+  const key = selector.querySelector('select');
+  const modeField = field('vault-mode','保险库模式','inherit',{options:[['inherit','继承全局设置'],['on','开启'],['off','关闭']]});
+  const mode = modeField.querySelector('select');
+  const effective = el('p',null,'muted');
+  const entries = el('div');
+  let request;
+  let loading = false;
+  let deleting = false;
+  let saving = false;
+  let count = 0;
+  const configuredMode = id => Object.hasOwn(settings.modes, id) ? settings.modes[id] : 'inherit';
+  const selectedLabel = () => key.selectedOptions[0].textContent;
+  const modeSave = button('保存 Key 模式',async () => {
+    const id = key.value;
+    if (!id || modeSave.disabled) return;
+    saving = true;
+    updateControls();
+    try {
+      settings = await api('/secret-vault','PUT',{key_id:id,mode:mode.value});
+      if (current()) { updateEffective(); notice('Key 模式已保存'); }
+    } catch (e) { if (current()) notice(e.message,true); }
+    finally { saving = false; updateControls(); }
+  });
+  const clear = button('清空此 Key 的记录',async () => {
+    if (!key.value || clear.disabled || !confirm(`确定清空「${selectedLabel()}」的所有占位符记录？此操作不可撤销。`)) return;
+    await removeEntry({clear:true});
+  },'danger');
+  entriesPanel.append(selector,modeField,effective,actions(modeSave,clear),
+    el('p','只显示脱敏原值和完整占位符，每个 Key 最多列出 256 条。删除后，相应占位符无法再用于还原。','muted'), entries);
+  view.append(globalPanel, entriesPanel);
+
+  function updateEffective() {
+    effective.textContent = !key.value ? '' : `当前生效状态：${settings.enabled && configuredMode(key.value) !== 'off' ? '开启' : '关闭'}`;
+  }
+  function updateControls() {
+    key.disabled = deleting || saving;
+    mode.disabled = !key.value || key.disabled;
+    modeSave.disabled = mode.disabled;
+    globalSave.disabled = saving || deleting;
+    clear.disabled = mode.disabled || loading || count === 0;
+  }
+  function renderMode() {
+    mode.value = configuredMode(key.value);
+    updateControls();
+    updateEffective();
+  }
+  async function loadEntries() {
+    request?.abort();
+    const id = key.value;
+    count = 0;
+    loading = Boolean(id);
+    updateControls();
+    entries.replaceChildren(el('p',id ? '正在读取记录…' : '选择下游 Key 后查看记录。','muted'));
+    if (!id) return;
+    const controller = request = new AbortController();
+    try {
+      const result = await api(`/secret-vault/entries?${new URLSearchParams({key_id:id})}`,'GET',undefined,controller.signal);
+      if (request !== controller || !current()) return;
+      count = result.entries.length;
+      const formatTime = timestamp => timestamp ? new Date(timestamp).toLocaleString('zh-CN') : '—';
+      entries.replaceChildren(table(['脱敏原值','完整占位符','最后使用','过期时间','操作'], result.entries.map(row => [
+        row.mask, el('code',row.token), formatTime(row.last_used_at), formatTime(row.expires_at),
+        button('删除',async () => {
+          if (deleting || saving || key.value !== id || !confirm(`确定删除「${selectedLabel()}」的这条占位符记录？此操作不可撤销。`)) return;
+          await removeEntry({token:row.token});
+        },'danger')
+      ])));
+    } catch (e) {
+      if (request === controller && current()) entries.replaceChildren(el('p',e.message,'error'));
+    } finally {
+      if (request === controller) { loading = false; updateControls(); }
+    }
+  }
+  async function removeEntry(action) {
+    deleting = true;
+    updateControls();
+    try {
+      await api('/secret-vault/entries','DELETE',{key_id:key.value,...action});
+      if (current()) { notice(action.clear ? '此 Key 的记录已清空' : '记录已删除'); await loadEntries(); }
+    } catch (e) { if (current()) notice(e.message,true); }
+    finally { deleting = false; updateControls(); }
+  }
+  globalForm.addEventListener('submit',async event => {
+    event.preventDefault();
+    if (globalSave.disabled) return;
+    saving = true;
+    updateControls();
+    try {
+      settings = await api('/secret-vault','PUT',{enabled:toggle.querySelector('input').checked,days:days.querySelector('input').valueAsNumber});
+      if (current()) { updateEffective(); notice('全局设置已保存'); await loadEntries(); }
+    } catch (e) { if (current()) notice(e.message,true); }
+    finally { saving = false; updateControls(); }
+  });
+  key.addEventListener('change',() => { renderMode(); void loadEntries(); });
+  renderMode();
+  void loadEntries();
+  return view;
+}
+
 let circuitHistoryPending = false;
 async function refreshCircuitHistory() {
   const historyBody = $('circuit-history');
@@ -1566,6 +1681,11 @@ async function navigate(page,{refreshLogFilters=false}={}){
     }
     const config=await api('/config'); if(generation!==state.generation)return;
     state.config={...config,channels:config.channels || [],models:config.models || [],keys:config.keys || []};
+    if (page === 'secret-vault') {
+      const settings = await api('/secret-vault');
+      if (generation === state.generation) $('content').replaceChildren(secretVaultPage(settings, state.config.keys));
+      return;
+    }
     if (page === 'circuit-breaker') {
       const data = await api('/circuit-breaker');
       if (generation === state.generation) $('content').replaceChildren(circuitBreakerPage(data));

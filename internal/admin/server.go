@@ -23,6 +23,7 @@ import (
 
 	"aigateway/internal/config"
 	"aigateway/internal/gateway"
+	"aigateway/internal/secret"
 )
 
 //go:embed web/*
@@ -123,6 +124,8 @@ type Server struct {
 	location                *time.Location
 	metrics                 Metrics
 	circuitHistory          CircuitHistoryProvider
+	secretVault             atomic.Pointer[secret.Vault]
+	secretVaultSettingsMu   sync.Mutex
 	exportingLogs           atomic.Bool
 	exportingUpstreamErrors atomic.Bool
 	mu                      sync.Mutex
@@ -209,6 +212,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.model(w, r, p)
 	case p == "/keys" || strings.HasPrefix(p, "/keys/"):
 		s.key(w, r, p)
+	case r.URL.Path == "/api/admin/secret-vault":
+		s.secretVaultSettings(w, r)
+	case r.URL.Path == "/api/admin/secret-vault/entries":
+		s.secretVaultEntries(w, r)
 	case p == "/usage" && r.Method == "GET":
 		s.usage(w, r)
 	case p == "/usage" && r.Method == "DELETE":
