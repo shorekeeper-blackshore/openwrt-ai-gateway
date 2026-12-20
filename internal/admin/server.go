@@ -35,6 +35,7 @@ type Metrics interface {
 	KeyQuotaTotals(keyIDs []string) map[string]int64
 	ResetKeyQuota(keyID string) error
 	Usage(keyID string, from, to time.Time) []UsageTotal
+	UsageWithTimeline(keyID string, from, to time.Time) ([]UsageTotal, UsageTimeline)
 	Logs(ctx context.Context, query LogQuery) LogPage
 	ExportLogs(context.Context, func(string, []ExportLogRecord) error) error
 	UpstreamErrors(context.Context, UpstreamErrorQuery) (UpstreamErrorPage, error)
@@ -155,7 +156,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/analysis.html", "/analysis.css", "/analysis.js":
 		serveAnalysisAsset(w, r)
 		return
-	case "/", "/style.css", "/app.js", "/favicon.svg", "/usage-shared.css", "/usage-shared.js":
+	case "/", "/style.css", "/app.js", "/favicon.svg", "/usage-shared.css", "/usage-shared.js", "/usage-trends.js":
 		name := strings.TrimPrefix(r.URL.Path, "/")
 		if name == "" {
 			name = "index.html"
@@ -170,7 +171,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		case "style.css", "usage-shared.css":
 			w.Header().Set("Content-Type", "text/css; charset=utf-8")
-		case "app.js", "usage-shared.js":
+		case "app.js", "usage-shared.js", "usage-trends.js":
 			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		case "favicon.svg":
 			w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")

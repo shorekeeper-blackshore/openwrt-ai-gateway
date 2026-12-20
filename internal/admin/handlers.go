@@ -261,31 +261,39 @@ func removeString(a []string, x string) []string {
 	return out
 }
 func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	withTimeline := query.Get("timeline") == "1"
 	if s.metrics == nil {
-		s.json(w, 200, map[string]any{"rows": []any{}, "from": "", "to": ""})
+		response := map[string]any{"rows": []any{}, "from": "", "to": ""}
+		if withTimeline {
+			response["timeline"] = UsageTimeline{Granularity: "day", Buckets: []string{}, Rows: []UsageTimelineRow{}}
+		}
+		s.json(w, 200, response)
 		return
 	}
 	now := time.Now().In(s.location)
-	period := r.URL.Query().Get("period")
-	from, to := now, now
+	// Usage queries are inclusive calendar dates. Use noon as the local
+	// anchor so a DST transition that skips midnight cannot change the date.
+	today := time.Date(now.Year(), now.Month(), now.Day(), 12, 0, 0, 0, s.location)
+	period := query.Get("period")
+	from, to := today, today
 	switch period {
 	case "today", "":
-		from = now
 	case "yesterday":
-		from = now.AddDate(0, 0, -1)
+		from = today.AddDate(0, 0, -1)
 		to = from
 	case "7d":
-		from = now.AddDate(0, 0, -6)
+		from = today.AddDate(0, 0, -6)
 	case "30d":
-		from = now.AddDate(0, 0, -29)
+		from = today.AddDate(0, 0, -29)
 	case "custom":
 		var e error
-		from, e = time.ParseInLocation("2006-01-02", r.URL.Query().Get("from"), s.location)
+		from, e = time.ParseInLocation("2006-01-02T15", query.Get("from")+"T12", s.location)
 		if e != nil {
 			s.fail(w, 400, "invalid date")
 			return
 		}
-		to, e = time.ParseInLocation("2006-01-02", r.URL.Query().Get("to"), s.location)
+		to, e = time.ParseInLocation("2006-01-02T15", query.Get("to")+"T12", s.location)
 		if e != nil || to.Before(from) || to.Sub(from) > 366*24*time.Hour {
 			s.fail(w, 400, "invalid date range")
 			return
@@ -294,9 +302,15 @@ func (s *Server) usage(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, 400, "invalid period")
 		return
 	}
-	from = time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, s.location)
-	to = time.Date(to.Year(), to.Month(), to.Day(), 23, 59, 59, 999999999, s.location)
-	s.json(w, 200, map[string]any{"rows": s.metrics.Usage(r.URL.Query().Get("key_id"), from, to), "from": from.Format("2006-01-02"), "to": to.Format("2006-01-02")})
+	keyID := query.Get("key_id")
+	response := map[string]any{"from": from.Format("2006-01-02"), "to": to.Format("2006-01-02")}
+	if withTimeline {
+		rows, timeline := s.metrics.UsageWithTimeline(keyID, from, to)
+		response["rows"], response["timeline"] = rows, timeline
+	} else {
+		response["rows"] = s.metrics.Usage(keyID, from, to)
+	}
+	s.json(w, 200, response)
 }
 func (s *Server) deleteUsage(w http.ResponseWriter) {
 	if s.metrics == nil {

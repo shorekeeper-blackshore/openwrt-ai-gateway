@@ -49,9 +49,11 @@ type Vault struct {
 // Settings holds the gateway policy; storage and maintenance operations do not
 // depend on whether the gateway is currently applying that policy.
 type Settings struct {
-	Enabled bool              `json:"enabled"`
-	Days    int               `json:"days"`
-	Modes   map[string]string `json:"modes"`
+	Enabled    bool              `json:"enabled"`
+	Days       int               `json:"days"`
+	Modes      map[string]string `json:"modes"`
+	Prompt     string            `json:"prompt,omitempty"`
+	ToolGrants []ToolGrant       `json:"tool_grants,omitempty"`
 }
 
 // Entry is the redacted administrative view of a mapping.
@@ -259,6 +261,12 @@ func (v *Vault) SetSettings(s Settings) error {
 		if !validKeyID(id) || len(mode) > 32 {
 			return errors.New("invalid vault key override")
 		}
+	}
+	if !ValidPrompt(s.Prompt) {
+		return errors.New("invalid vault prompt")
+	}
+	if err := ValidateToolGrants(s.ToolGrants); err != nil {
+		return err
 	}
 	data, err := json.Marshal(s)
 	if err != nil || len(data) > maxSettings {

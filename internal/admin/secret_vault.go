@@ -36,10 +36,13 @@ func (s *Server) secretVaultSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Enabled *bool  `json:"enabled"`
-		Days    *int   `json:"days"`
-		KeyID   string `json:"key_id"`
-		Mode    string `json:"mode"`
+		Enabled       *bool               `json:"enabled"`
+		Days          *int                `json:"days"`
+		KeyID         string              `json:"key_id"`
+		Mode          string              `json:"mode"`
+		Prompt        *string             `json:"prompt"`
+		RestorePrompt bool                `json:"restore_prompt"`
+		ToolGrants    *[]secret.ToolGrant `json:"tool_grants"`
 	}
 	if r.Method == http.MethodPut {
 		if !decode(w, r, &input) {
@@ -49,9 +52,23 @@ func (s *Server) secretVaultSettings(w http.ResponseWriter, r *http.Request) {
 			s.fail(w, http.StatusBadRequest, "保留天数必须为 1–3650 的整数")
 			return
 		}
+		if input.Prompt != nil && (*input.Prompt == "" || !secret.ValidPrompt(*input.Prompt)) {
+			s.fail(w, http.StatusBadRequest, "提示词必须为 1–4000 字，且不能只有空白")
+			return
+		}
+		if input.RestorePrompt && (input.Prompt != nil || input.Days != nil || input.Enabled != nil || input.ToolGrants != nil || input.Mode != "" || input.KeyID != "") {
+			s.fail(w, http.StatusBadRequest, "恢复默认提示词不能与其他更新同时提交")
+			return
+		}
+		if input.ToolGrants != nil {
+			if err := secret.ValidateToolGrants(*input.ToolGrants); err != nil {
+				s.fail(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
 		switch input.Mode {
 		case "":
-			if input.KeyID != "" || (input.Enabled == nil && input.Days == nil) {
+			if input.KeyID != "" || (input.Enabled == nil && input.Days == nil && input.Prompt == nil && !input.RestorePrompt && input.ToolGrants == nil) {
 				s.fail(w, http.StatusBadRequest, "缺少保险库设置或 Key 模式")
 				return
 			}
@@ -83,6 +100,32 @@ func (s *Server) secretVaultSettings(w http.ResponseWriter, r *http.Request) {
 		if input.Days != nil {
 			settings.Days = *input.Days
 		}
+		if input.Prompt != nil {
+			settings.Prompt = *input.Prompt
+		}
+		if input.RestorePrompt {
+			settings.Prompt = ""
+		}
+		if input.ToolGrants != nil {
+			old := make(map[secret.ToolGrant]bool)
+			for _, grant := range settings.ToolGrants {
+				old[grant] = true
+			}
+			for _, grant := range *input.ToolGrants {
+				if old[grant] {
+					continue
+				}
+				if !s.secretVaultHasKey(grant.KeyID) {
+					s.fail(w, http.StatusBadRequest, "工具授权的下游 Key 不存在")
+					return
+				}
+				if _, ok, err := vault.Lookup(grant.KeyID, grant.Token); err != nil || !ok {
+					s.fail(w, http.StatusBadRequest, "工具授权的凭证引用不存在、已过期或不属于该 Key")
+					return
+				}
+			}
+			settings.ToolGrants = *input.ToolGrants
+		}
 		if input.Mode == "inherit" {
 			delete(settings.Modes, input.KeyID)
 		} else if input.Mode != "" {
@@ -104,7 +147,11 @@ func (s *Server) secretVaultSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	s.json(w, http.StatusOK, map[string]any{"enabled": settings.Enabled, "days": settings.Days, "modes": modes})
+	s.json(w, http.StatusOK, map[string]any{
+		"enabled": settings.Enabled, "days": settings.Days, "modes": modes,
+		"prompt": settings.EffectivePrompt(), "prompt_is_default": settings.Prompt == "",
+		"tool_grants": settings.ToolGrants,
+	})
 }
 
 func (s *Server) secretVaultEntries(w http.ResponseWriter, r *http.Request) {
@@ -135,11 +182,11 @@ func (s *Server) secretVaultEntries(w http.ResponseWriter, r *http.Request) {
 		}
 		keyID = input.KeyID
 	}
-	if keyID == "" {
+	if r.Method == http.MethodDelete && keyID == "" {
 		s.fail(w, http.StatusBadRequest, "请选择下游 Key")
 		return
 	}
-	if !s.secretVaultHasKey(keyID) {
+	if keyID != "" && !s.secretVaultHasKey(keyID) {
 		s.fail(w, http.StatusNotFound, "下游 Key 不存在")
 		return
 	}
@@ -151,10 +198,23 @@ func (s *Server) secretVaultEntries(w http.ResponseWriter, r *http.Request) {
 		s.json(w, http.StatusOK, map[string]bool{"ok": true})
 		return
 	}
-	entries, err := vault.List(keyID)
-	if err != nil {
-		s.fail(w, http.StatusInternalServerError, "无法读取保险库记录")
-		return
+	keyIDs := []string{keyID}
+	if keyID == "" {
+		keyIDs = nil
+		for _, key := range s.store.Snapshot().Keys {
+			if !key.Deleted {
+				keyIDs = append(keyIDs, key.ID)
+			}
+		}
+	}
+	var entries []secret.Entry
+	for _, id := range keyIDs {
+		rows, err := vault.List(id)
+		if err != nil {
+			s.fail(w, http.StatusInternalServerError, "无法读取保险库记录")
+			return
+		}
+		entries = append(entries, rows...)
 	}
 	// Explicitly allowlist the public fields even if the vault entry grows later.
 	type entryResponse struct {

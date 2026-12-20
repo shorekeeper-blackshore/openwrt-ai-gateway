@@ -98,10 +98,48 @@ func TestAdminSecretVault(t *testing.T) {
 		return token
 	}
 	token, other := put(first), put(second)
+	checkPrompt := func(w *httptest.ResponseRecorder, want string, isDefault bool, grantCount int) {
+		t.Helper()
+		var data struct {
+			Prompt    string             `json:"prompt"`
+			IsDefault bool               `json:"prompt_is_default"`
+			Grants    []secret.ToolGrant `json:"tool_grants"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &data); err != nil || data.Prompt != want || data.IsDefault != isDefault || len(data.Grants) != grantCount {
+			t.Fatal("unexpected prompt or tool grant settings")
+		}
+	}
+	checkPrompt(request("GET", settings, "", origin, 200), secret.DefaultPrompt, true, 0)
+	checkPrompt(request("PUT", settings, `{"prompt":"Custom guidance"}`, origin, 200), "Custom guidance", false, 0)
+	request("PUT", settings, `{"prompt":" "}`, origin, 400)
+	request("PUT", settings, `{"restore_prompt":true,"days":3}`, origin, 400)
+	grantBody := func(ref, url string) string {
+		body, err := json.Marshal(map[string]any{"tool_grants": []secret.ToolGrant{{KeyID: first, Token: ref, Name: "check_status", URL: url}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	request("PUT", settings, grantBody(other, "https://api.example.com/status"), origin, 400)
+	request("PUT", settings, grantBody(token, "https://api.example.com/status?x=y"), origin, 400)
+	checkPrompt(request("PUT", settings, grantBody(token, "https://api.example.com/status"), origin, 200), "Custom guidance", false, 1)
+	checkPrompt(request("PUT", settings, `{"restore_prompt":true}`, origin, 200), secret.DefaultPrompt, true, 1)
+	checkSettings(request("GET", settings, "", origin, 200), true, 10, "")
 	listPath := entries + "?key_id=" + first
-	request("GET", entries, "", origin, 400)
-	w := request("GET", listPath, "", origin, 200)
 	var result struct{ Entries []secret.Entry }
+	all := request("GET", entries, "", origin, 200)
+	if err := json.Unmarshal(all.Body.Bytes(), &result); err != nil || len(result.Entries) != 2 || strings.Contains(all.Body.String(), privateValue) {
+		t.Fatalf("expected two masked entries: %v", err)
+	}
+	want := map[string]string{first: token, second: other}
+	for _, row := range result.Entries {
+		if want[row.KeyID] != row.Token || row.Mask == "" {
+			t.Fatal("unexpected entry in all-keys view")
+		}
+		delete(want, row.KeyID)
+	}
+	request("DELETE", entries, `{"clear":true}`, origin, 400)
+	w := request("GET", listPath, "", origin, 200)
 	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || len(result.Entries) != 1 {
 		t.Fatalf("expected one entry: %v", err)
 	}
@@ -128,6 +166,9 @@ func TestAdminSecretVault(t *testing.T) {
 	}
 	request("DELETE", "/api/admin/keys/"+second, `{}`, origin, 200)
 	request("GET", entries+"?key_id="+second, "", origin, 404)
+	if got := request("GET", entries, "", origin, 200).Body.String(); !strings.Contains(got, `"entries":[]`) {
+		t.Fatal("all-keys view retained deleted records")
+	}
 	if rows, err := vault.List(second); err != nil || len(rows) != 0 {
 		t.Fatalf("revoked Key was not wiped: %v", err)
 	}

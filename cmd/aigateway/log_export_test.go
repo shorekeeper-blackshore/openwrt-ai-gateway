@@ -122,6 +122,7 @@ func TestLogExportAndAnonymousAnalysis(t *testing.T) {
 	}
 	for path, contentType := range map[string]string{
 		"/favicon.svg": "image/svg+xml", "/usage-shared.js": "application/javascript", "/usage-shared.css": "text/css",
+		"/usage-trends.js": "application/javascript",
 	} {
 		resp := get(path)
 		if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), contentType) {

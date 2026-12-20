@@ -16,10 +16,14 @@ import (
 var errSecretPayload = errors.New("invalid secret payload")
 
 type secretRequest struct {
-	vault   *secret.Vault
-	key     config.Key
-	allowed map[string]bool
-	byValue map[string]string
+	vault    *secret.Vault
+	key      config.Key
+	allowed  map[string]bool
+	byValue  map[string]string
+	prompt   string
+	toolRefs map[string]bool
+	failed   bool
+	textOnly bool
 }
 
 func (h *Handler) SetSecretVault(v *secret.Vault) { h.vault = v }
@@ -36,7 +40,13 @@ func (h *Handler) secretPolicy(key config.Key) (*secretRequest, bool) {
 	if !cfg.Enabled || cfg.Modes[key.ID] == "off" {
 		return nil, false
 	}
-	return &secretRequest{vault: h.vault, key: key, allowed: map[string]bool{}, byValue: map[string]string{}}, true
+	toolRefs := make(map[string]bool)
+	for _, grant := range cfg.ToolGrants {
+		if grant.KeyID == key.ID {
+			toolRefs[grant.Token] = true
+		}
+	}
+	return &secretRequest{vault: h.vault, key: key, allowed: map[string]bool{}, byValue: map[string]string{}, prompt: cfg.EffectivePrompt(), toolRefs: toolRefs}, true
 }
 
 func (s *secretRequest) active(store *config.Store) bool {
@@ -64,7 +74,8 @@ func (s *secretRequest) restorer(store *config.Store) func(string) string {
 	budget := maxResponse / 8 // Bound expansion, including JSON escaping, on the router.
 	return func(value string) string {
 		return secretToken.ReplaceAllStringFunc(value, func(t string) string {
-			if !s.allowed[t] || budget <= 0 || !s.active(store) {
+			// Tool-bound credentials must not enter the agent's transcript through text restoration.
+			if !s.textOnly || s.toolRefs[t] || !s.allowed[t] || budget <= 0 || !s.active(store) {
 				return t
 			}
 			raw, ok, e := s.vault.Lookup(s.key.ID, t)
@@ -84,11 +95,16 @@ func (s *secretRequest) save(value string) string {
 	if t := s.byValue[value]; t != "" {
 		return t
 	}
-	if len(s.allowed) >= 64 || len(value) > 8<<10 || value == "" {
+	if len(s.allowed) >= 64 || len(value) > 8<<10 {
+		s.failed = true
+		return ""
+	}
+	if value == "" {
 		return ""
 	}
 	t, err := s.vault.Put(s.key.ID, value)
 	if err != nil {
+		s.failed = true
 		return ""
 	}
 	s.allowed[t] = true
@@ -140,6 +156,7 @@ func (s *secretRequest) redactText(value string, depth int) (string, error) {
 
 func (s *secretRequest) redactEmbedded(v any, depth int) bool {
 	if depth > 32 {
+		s.failed = true
 		return false
 	}
 	changed := false
@@ -199,14 +216,21 @@ func secretObject(body []byte) (map[string]any, error) {
 func secretMap(v any) map[string]any { m, _ := v.(map[string]any); return m }
 func secretArray(v any) []any        { a, _ := v.([]any); return a }
 
-func (s *secretRequest) redactPayload(_ protocol.Protocol, body []byte) ([]byte, error) {
+func (s *secretRequest) redactPayload(p protocol.Protocol, body []byte) ([]byte, error) {
 	root, err := secretObject(body)
-	if err != nil || !s.redactEmbedded(root, 0) {
+	if err != nil {
+		return nil, errSecretPayload
+	}
+	s.textOnly = pureSecretRequest(p, root)
+	changed := s.redactEmbedded(root, 0)
+	if s.failed {
+		return nil, errSecretPayload
+	}
+	if !changed {
 		return body, nil
 	}
 	if b, err := json.Marshal(root); err == nil && len(b) <= maxRequest {
 		return b, nil
 	}
-	clear(s.allowed)
-	return body, nil
+	return nil, errSecretPayload
 }

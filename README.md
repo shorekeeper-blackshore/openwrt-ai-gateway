@@ -10,9 +10,11 @@ OpenWrt AI Gateway 是面向 OpenWrt 24.10 及兼容 `opkg` 系统的 AI API 网
 
 > **版本与开源说明：** 本项目自 **1.0.0** 版本起以 **GNU GPL v3.0 或更高版本**开源。详见仓库中的 `LICENSE`。
 
-### v1.1.8 更新
+### v1.1.9 更新
 
-- 新增「会话密钥保险库」，在发往上游前尽力将敏感值替换为占位符，并在下游响应中尝试还原。默认关闭，详见下方「会话密钥保险库」。
+- **控制台改版**：概览和用量统计改用密钥、模型 Token 折线图，移除柱状图和饼状图；悬停显示附近曲线与精确 Token 用量，用量页支持按模型筛密钥、按密钥筛模型。移除右侧栏，调整左侧导航和渠道列表布局。
+- **小时用量**：1–3 天按小时展示，超过 3 天按日展示；缺失小时明细会在启动和查询时自动从可核对的本地请求日志补录，不修改日汇总或配额。
+- **会话密钥保险库**：记录页默认显示全部下游 Key，可按单个 Key 筛选；可逐条删除记录。**Agent / MCP 工具调用目前不可用**，保险库记录管理不受影响。
 
 ### v1.1.7 更新
 
@@ -72,20 +74,20 @@ OpenWrt AI Gateway 是面向 OpenWrt 24.10 及兼容 `opkg` 系统的 AI API 网
 
 ### 下载与安装（OpenWrt IPK / opkg）
 
-1. 前往 [GitHub Releases](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.8) 下载与设备软件包架构匹配的 `luci-app-aigateway` IPK。若附件不可用，可按本文的源码构建步骤生成。
+1. 前往 [GitHub Releases](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.9) 下载与设备软件包架构匹配的 `luci-app-aigateway` IPK。若附件不可用，可按本文的源码构建步骤生成。
 2. 在 LuCI 的软件包页面上传安装，或通过 SSH 执行：
 
    ```sh
    # 示例文件名适用于 aarch64_cortex-a53，其他设备请替换为实际下载的文件名。
    opkg update
-   opkg install /tmp/luci-app-aigateway_1.1.8_aarch64_cortex-a53.ipk
+   opkg install /tmp/luci-app-aigateway_1.1.9_aarch64_cortex-a53.ipk
    ```
 
 3. 安装后进入 **服务 → AI Gateway**，设置管理密码、启用服务并保存应用。
 
 安装包包含 AI Gateway 服务和 LuCI 配置界面，适用于使用 `opkg`、LuCI 与 ucode 的 OpenWrt 发行版（例如 OpenWrt 24.10）。请按设备执行 `opkg print-architecture` 确认架构，不要仅根据 CPU 名称猜选。
 
-### 从 v1.1.x 升级到 v1.1.8
+### 从 v1.1.x 升级到 v1.1.9
 
 1. 执行 `/etc/init.d/aigateway stop`，再备份 `/etc/config/aigateway` 与整个 `/etc/aigateway/`。后者包含渠道、密钥配置及 `usage.db` 用量数据库。将备份保存到受保护的位置。
 2. 用上述 `opkg install /tmp/…ipk` 命令直接安装匹配架构的新包。安装后检查 LuCI 设置并执行 `/etc/init.d/aigateway restart`。
@@ -140,9 +142,13 @@ OpenAI Responses 同样使用 Bearer Key。Anthropic 客户端可使用 `x-api-k
 
 在管理控制台侧栏进入 **会话密钥保险库 → 全局设置**，勾选「启用会话密钥保险库」并保存。全局默认关闭；在「按下游 Key 查看记录」中选择 Key 后，可将「保险库模式」设为「继承全局设置」（默认）、「开启」或「关闭」，并点击「保存 Key 模式」。全局关闭时，单独设为「开启」也不会生效；全局开启时，只有设为「关闭」的 Key 不启用。以页面的「当前生效状态」为准。
 
-启用后，网关以请求可用性为先，只自动识别固定凭证格式，例如 PEM 私钥、`sk-` Token、JWT、Bearer/Basic 凭证、Cookie 以及常见供应商 Token。普通文字、字段名和自然语言（包括「密码」「密钥」「结算」「预扣」）不会触发自动脱敏；普通内容只有包在 `<secret>...</secret>` 中才会按显式标记处理。匹配且能保存映射的值替换为占位符，无法匹配或无法替换的内容按原样转发。单项处理或本地映射存储失败时，受影响的原文也可能上送。**启用脱敏不保证敏感数据不会泄露；不要发送不能交给上游的内容。**
+启用后，网关以请求可用性为先，只自动识别固定凭证格式，例如 PEM 私钥、`sk-` Token、JWT、Bearer/Basic 凭证、Cookie 以及常见供应商 Token。普通文字、字段名和自然语言（包括「密码」「密钥」「结算」「预扣」）不会触发自动脱敏；普通内容只有包在 `<secret>...</secret>` 中才会按显式标记处理。匹配的值替换为占位符，映射保存、脱敏或受保护请求转换失败时会拒绝请求。未识别的内容仍会按原样转发。
 
-网关只尝试还原本次请求中已识别或生成、属于同一下游 Key 且映射仍有效的响应占位符，否则可能原样返回。映射默认自最后一次成功使用起滚动保留 **7 天**，可设为 **1–3650 天**，与日志保留独立。控制台显示遮盖后的原值和完整占位符，可逐条删除或清空该 Key 的记录；映射到期或删除后不能再用于还原。
+请求含有效引用时，网关在脱敏后把使用说明放入上游协议的系统指令。可在 **会话密钥保险库 → 全局设置** 编辑提示词，点击 **恢复默认提示词** 并确认即可保存内置版本。
+
+记录页默认显示全部下游 Key，可按单个 Key 筛选。映射默认滚动保留 7 天，可设为 1–3650 天。
+
+> **已知限制：会话密钥保险库的 Agent / MCP 工具调用目前不可用。** 保险库记录管理不受影响。
 
 ### 用量和请求日志
 
@@ -162,14 +168,14 @@ OpenAI Responses 同样使用 Bearer Key。Anthropic 客户端可使用 `x-api-k
 
 ### 架构与已知验证状态
 
-[v1.1.8 发布页](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.8)的四种 IPK 下载入口：
+[v1.1.9 发布页](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.9)的四种 IPK 下载入口：
 
-- [`aarch64_cortex-a53`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.8/luci-app-aigateway_1.1.8_aarch64_cortex-a53.ipk)
-- [`aarch64_cortex-a72`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.8/luci-app-aigateway_1.1.8_aarch64_cortex-a72.ipk)
-- [`aarch64_generic`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.8/luci-app-aigateway_1.1.8_aarch64_generic.ipk)
-- [`x86_64`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.8/luci-app-aigateway_1.1.8_x86_64.ipk)
+- [`aarch64_cortex-a53`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.9/luci-app-aigateway_1.1.9_aarch64_cortex-a53.ipk)
+- [`aarch64_cortex-a72`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.9/luci-app-aigateway_1.1.9_aarch64_cortex-a72.ipk)
+- [`aarch64_generic`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.9/luci-app-aigateway_1.1.9_aarch64_generic.ipk)
+- [`x86_64`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.9/luci-app-aigateway_1.1.9_x86_64.ipk)
 
-若附件不可用，请按下方步骤从源码构建。若安装失败，请提供设备型号、`opkg print-architecture` 输出和安装日志。v1.1.8 的四种 IPK 均已交叉构建并校验 SHA-256，校验文件见发布页；尚未在路由器上实装验证。
+若附件不可用，请按下方步骤从源码构建。若安装失败，请提供设备型号、`opkg print-architecture` 输出和安装日志。v1.1.9 的四种 IPK 均已交叉构建并校验 SHA-256，校验文件见发布页；尚未在路由器上实装验证。
 
 ### 故障排查
 
@@ -187,7 +193,7 @@ OpenAI Responses 同样使用 Bearer Key。Anthropic 客户端可使用 `x-api-k
 
 ```sh
 for arch in aarch64_cortex-a53 aarch64_cortex-a72 aarch64_generic x86_64; do
-  python3 openwrt/build-ipk.py --arch "$arch" --version 1.1.8 || exit 1
+  python3 openwrt/build-ipk.py --arch "$arch" --version 1.1.9 || exit 1
 done
 
 go test -race ./...
@@ -208,9 +214,11 @@ OpenWrt AI Gateway is an AI API gateway for OpenWrt 24.10 and compatible `opkg` 
 
 > **Version and license:** Starting with version **1.0.0**, this project is released under the **GNU GPL, version 3 or later**. See `LICENSE` in the repository.
 
-### What's new in v1.1.8
+### What's new in v1.1.9
 
-- The new conversation secret vault attempts to replace secrets with placeholders before forwarding requests and to restore them in downstream responses. It is off by default. See **Conversation secret vault** below.
+- **Console refresh.** The overview and usage pages now use token line charts for keys and models, replacing bar and pie charts. Hovering shows nearby curves and exact token counts. Usage filters models by key and keys by model. The right rail is removed, with navigation and channel-list layout adjustments.
+- **Hourly usage.** Ranges of 1–3 days use hourly buckets; longer ranges use daily buckets. Missing hourly detail is repaired from reconcilable local request logs at startup and on query, without changing daily totals or quotas.
+- **Conversation secret vault.** The records page defaults to all downstream keys, supports single-key filtering, and allows per-entry deletion. **Agent/MCP tool calls are currently unavailable.** Vault record management is unaffected.
 
 ### What's new in v1.1.7
 
@@ -270,20 +278,20 @@ OpenWrt AI Gateway is an AI API gateway for OpenWrt 24.10 and compatible `opkg` 
 
 ### Download and install (OpenWrt IPK / opkg)
 
-1. Download the `luci-app-aigateway` IPK for your device's OpenWrt package architecture from [GitHub Releases](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.8). If no asset matches, follow the build instructions below.
+1. Download the `luci-app-aigateway` IPK for your device's OpenWrt package architecture from [GitHub Releases](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.9). If no asset matches, follow the build instructions below.
 2. Upload and install it from LuCI's software page, or run over SSH:
 
    ```sh
    # Replace this example filename with the one you downloaded.
    opkg update
-   opkg install /tmp/luci-app-aigateway_1.1.8_aarch64_cortex-a53.ipk
+   opkg install /tmp/luci-app-aigateway_1.1.9_aarch64_cortex-a53.ipk
    ```
 
 3. Open **Services → AI Gateway**, set an administration password, enable the service, and save/apply.
 
 The package includes the gateway service and LuCI configuration interface. It is intended for OpenWrt distributions using `opkg`, LuCI, and ucode (for example, OpenWrt 24.10). Run `opkg print-architecture` on your router to identify the correct package; do not choose based on the CPU name alone.
 
-### Upgrade from v1.1.x to v1.1.8
+### Upgrade from v1.1.x to v1.1.9
 
 1. Run `/etc/init.d/aigateway stop` and back up `/etc/config/aigateway` and the entire `/etc/aigateway/` directory. The latter contains channel and key configuration and the `usage.db` database. Keep the backup in a protected location.
 2. Install the new IPK for your architecture with `opkg install` as shown above. Review the LuCI settings and run `/etc/init.d/aigateway restart`.
@@ -336,11 +344,13 @@ New and rotated downstream keys use the `sk-` prefix; existing `aigw_` keys rema
 
 ### Conversation secret vault
 
-In the administration console sidebar, open **会话密钥保险库** (Conversation secret vault). Under **全局设置** (Global settings), enable **启用会话密钥保险库** and save; it is off by default. Under **按下游 Key 查看记录**, select a downstream key, set **保险库模式** (Vault mode) to **继承全局设置** (Inherit, the default), **开启** (On), or **关闭** (Off), then click **保存 Key 模式** (Save key mode). When the global switch is off, even a key set to On is inactive. When it is on, only keys set to Off are excluded. Check **当前生效状态** for the effective setting.
+In the administration console sidebar, open **会话密钥保险库** (Conversation secret vault). Under **全局设置** (Global settings), enable **启用会话密钥保险库** and save; it is off by default. Under **按下游 Key 查看记录**, the page defaults to all downstream keys and can be filtered to one key. To change a key's vault mode, select that key, set **保险库模式** (Vault mode) to **继承全局设置** (Inherit, the default), **开启** (On), or **关闭** (Off), then click **保存 Key 模式** (Save key mode). When the global switch is off, even a key set to On is inactive. When it is on, only keys set to Off are excluded. Check **当前生效状态** for the effective setting.
 
-When enabled, the gateway prioritizes request availability and automatically recognizes fixed credential formats such as PEM private keys, `sk-` tokens, JWTs, Bearer/Basic credentials, cookies, and common provider tokens. Ordinary text, field names, and natural-language words such as password, key, settlement, or reservation do not trigger automatic redaction. Ordinary content is handled only when wrapped in `<secret>...</secret>`. Recognized values are replaced when mappings can be stored; unmatched or unreplaceable content is forwarded unchanged. An item-level or local mapping storage failure can send the affected original text upstream. **Redaction does not guarantee against disclosure. Do not send content that must not reach your upstream.**
+When enabled, the gateway prioritizes request availability and automatically recognizes fixed credential formats such as PEM private keys, `sk-` tokens, JWTs, Bearer/Basic credentials, cookies, and common provider tokens. Ordinary text, field names, and natural-language words such as password, key, settlement, or reservation do not trigger automatic redaction. Ordinary content is handled only when wrapped in `<secret>...</secret>`. Recognized values are replaced with placeholders. Protected requests are rejected if mapping storage, redaction, or conversion fails. Unrecognized content is still forwarded unchanged. **Redaction does not guarantee against disclosure. Do not send content that must not reach your upstream.**
 
 The gateway attempts to restore a response placeholder only if it was recognized or generated in the current request and still has a valid mapping for the same downstream key; otherwise they may be returned unchanged. Mappings are retained for **7 days** by default on a rolling basis from their last successful use. Set **保留天数** to **1–3650 days**, independently of log retention. The console shows masked originals and complete placeholders. Delete individual mappings or clear the selected key’s records; expired or deleted mappings can no longer be used for restoration.
+
+> **Known limitation: Agent/MCP tool calls from the conversation secret vault are currently unavailable.** Vault record management is unaffected.
 
 ### Usage and request logs
 
@@ -360,14 +370,14 @@ The gateway attempts to restore a response placeholder only if it was recognized
 
 ### Architectures and test status
 
-IPK download links for the four architectures in the [v1.1.8 release](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.8):
+IPK download links for the four architectures in the [v1.1.9 release](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.9):
 
-- [`aarch64_cortex-a53`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.8/luci-app-aigateway_1.1.8_aarch64_cortex-a53.ipk)
-- [`aarch64_cortex-a72`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.8/luci-app-aigateway_1.1.8_aarch64_cortex-a72.ipk)
-- [`aarch64_generic`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.8/luci-app-aigateway_1.1.8_aarch64_generic.ipk)
-- [`x86_64`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.8/luci-app-aigateway_1.1.8_x86_64.ipk)
+- [`aarch64_cortex-a53`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.9/luci-app-aigateway_1.1.9_aarch64_cortex-a53.ipk)
+- [`aarch64_cortex-a72`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.9/luci-app-aigateway_1.1.9_aarch64_cortex-a72.ipk)
+- [`aarch64_generic`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.9/luci-app-aigateway_1.1.9_aarch64_generic.ipk)
+- [`x86_64`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.9/luci-app-aigateway_1.1.9_x86_64.ipk)
 
-If an asset is unavailable, build from source as shown below. If installation fails, provide your device model, the output of `opkg print-architecture`, and the installation log. All four v1.1.8 IPKs were cross-built and their SHA-256 checksums verified. The checksum file is on the release page. Installation on a router has not been tested.
+If an asset is unavailable, build from source as shown below. If installation fails, provide your device model, the output of `opkg print-architecture`, and the installation log. All four v1.1.9 IPKs were cross-built and their SHA-256 checksums verified. The checksum file is on the release page. Installation on a router has not been tested.
 
 ### Troubleshooting
 
@@ -385,7 +395,7 @@ Requires Go 1.24 or newer and Python 3. Example commands:
 
 ```sh
 for arch in aarch64_cortex-a53 aarch64_cortex-a72 aarch64_generic x86_64; do
-  python3 openwrt/build-ipk.py --arch "$arch" --version 1.1.8 || exit 1
+  python3 openwrt/build-ipk.py --arch "$arch" --version 1.1.9 || exit 1
 done
 
 go test -race ./...

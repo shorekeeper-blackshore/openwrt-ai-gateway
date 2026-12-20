@@ -26,7 +26,7 @@ const initialLogView = () => ({key:'', model:'', channel:'', direction:'', stage
 const state = { page:sessionStorage.getItem('admin-page') || 'dashboard', config:null, generation:0, period:'today', from:'', to:'',
   logs:initialLogView(), 'upstream-errors':initialLogView(),
   routes:{ query:'', page:1, size:20 }, reasoning:{ source:'', drafts:new Map(), pending:null, budgetPending:null },
-  expandedUsage:{ key:new Set(), model:new Set() } };
+  usageTrendFilters:{ key:null, model:null }, expandedUsage:{ key:new Set(), model:new Set() } };
 if (!Object.hasOwn(pages,state.page)) state.page='dashboard';
 const refreshPages = new Set(['dashboard','usage','logs']);
 let autoRefreshBusy = false;
@@ -35,7 +35,8 @@ let navigating = false;
 
 function canAutoRefresh() {
   return !$('app').hidden && !document.hidden && !$('editor').open && !$('discovery').open &&
-    !bubbleVisible() && !document.activeElement?.matches('input,select,textarea,.token-number,.usage-expand');
+    !bubbleVisible() && !document.querySelector('.trend-graph:hover .trend-tooltip:not([hidden])') &&
+    !document.activeElement?.matches('input,select,textarea,.token-number,.usage-expand,.dashboard button,.trend-graph');
 }
 const num = n => Number(n || 0).toLocaleString('zh-CN');
 const { token:tokenNum, integer:tokenInteger, grouped:groupedInteger, percent:cachePercent, totals:usageTotals,
@@ -66,11 +67,13 @@ async function api(endpoint, method='GET', body, signal) {
 }
 function showLogin() {
   state.generation++;
+  finishNavigation();
   state.config = null;
   state.routes = { query:'', page:1, size:20 };
   state.reasoning = { source:'', drafts:new Map(), pending:null, budgetPending:null };
   state.logs = initialLogView();
   state['upstream-errors'] = initialLogView();
+  state.usageTrendFilters = {key:null,model:null};
   hideBubble();
   setMenuOpen(false);
   $('app').hidden = true;
@@ -533,7 +536,14 @@ function listPage(page) {
   const c = state.config;
   if (page === 'channels') {
     const box = panel('渠道列表',button('新增渠道',()=>channelEditor(),'primary'));
-    box.append(table(['ID','名称','协议','上游地址','密钥','操作'],c.channels.map(r=>[r.id,r.name,protocols[r.protocol] || r.protocol,r.base_url,r.api_key_set ? '已设置' : '未设置',actions(button('发现模型',()=>discoverModels(r)),button('编辑',()=>channelEditor(r)),button('删除',()=>remove('channels',r.id,r.name),'danger'))]))); return box;
+    box.append(table(['ID','名称','协议','上游地址','密钥','操作'],c.channels.map(r => {
+      const address = el('span',r.base_url,'channel-address');
+      address.title = r.base_url;
+      const tools = actions(button('发现模型',()=>discoverModels(r)),button('编辑',()=>channelEditor(r)),button('删除',()=>remove('channels',r.id,r.name),'danger'));
+      tools.classList.add('channel-actions');
+      return [r.id,r.name,protocols[r.protocol] || r.protocol,address,r.api_key_set ? '已设置' : '未设置',tools];
+    })));
+    return box;
   }
   if (page === 'routes') return routesPage(c);
   const box = panel('密钥列表',button('新增密钥',()=>keyEditor(),'primary'));
@@ -932,7 +942,7 @@ function metric(label,value,formatter=num) {
 const unknownUsageModel = '未知模型';
 function usageGroups(rows, mode) {
   const currentNames = new Map((state.config?.keys || []).map(key => [key.id,key.name]));
-  const keyName = row => currentNames.get(row.key_id) || row.key_name || '已删除密钥';
+  const keyName = row => currentNames.get(row.key_id) || (row.key_name !== row.key_id && row.key_name) || '未命名密钥';
   if (mode === 'key') return rows.map(row => ({
     id:row.key_id, name:keyName(row), keyID:row.key_id, metrics:row,
     children:(row.models || []).map(model => ({ id:model.model || '', name:model.model || unknownUsageModel, metrics:model }))
@@ -962,13 +972,30 @@ function usageCards(rows) {
     metric('未知用量请求',totals.unknown_requests,groupedInteger));
   return cards;
 }
+function chartSVG(tag, attrs = {}) {
+  const node = document.createElementNS('http://www.w3.org/2000/svg',tag);
+  for (const [name,value] of Object.entries(attrs)) node.setAttribute(name,value);
+  return node;
+}
 async function dashboard() {
-  const rows=(await api('/usage?period=today')).rows || [];
-  const cards=el('div',null,'cards'); const c=state.config;
-  cards.append(metric('上游渠道',c.channels.length),metric('模型路由',c.models.length),metric('已启用密钥',c.keys.filter(k=>k.enabled).length));
-  const wrap = el('div');
+  const config = state.config;
+  const result = await api('/usage?period=today&timeline=1');
+  const rows = result.rows || [];
+  const wrap = el('div',null,'dashboard');
   wrap.dataset.refreshData = '';
-  wrap.append(cards,usageCards(rows),...usagePanels(rows));
+  const hero = el('section',null,'dashboard-hero');
+  const intro = el('div',null,'dashboard-intro');
+  intro.append(el('p',result.from ? `今日 · ${result.from}` : '今日','dashboard-date'), el('h2','网关运行概况'),
+    el('p','查看今日流量与当前配置。','dashboard-summary'), actions(
+      button('查看用量',() => openPage('usage')), button('请求日志',() => openPage('logs'))));
+  const inventory = el('div',null,'dashboard-inventory');
+  inventory.append(metric('上游渠道',config.channels.length),metric('模型路由',config.models.length),
+    metric('已启用密钥',config.keys.filter(k=>k.enabled).length));
+  hero.append(intro,inventory);
+  const charts = el('div',null,'dashboard-charts');
+  const trend = usageTrendIndex(result.timeline,rows,config);
+  charts.append(usageTrendPanel(trend,'key'),usageTrendPanel(trend,'model'));
+  wrap.append(hero,usageCards(rows),charts,...usagePanels(rows));
   return wrap;
 }
 async function usagePage() {
@@ -979,24 +1006,40 @@ async function usagePage() {
   const to=el('input'); to.type='date'; to.value=state.to; to.setAttribute('aria-label','结束日期');
   const toggle=()=>{from.hidden=to.hidden=period.value!=='custom';}; period.addEventListener('change',toggle); toggle();
   filters.append(period,from,to,button('查询',()=>{if(period.value==='custom'&&(!from.value||!to.value||from.value>to.value)) throw new Error('请选择有效的起止日期'); state.period=period.value; state.from=from.value; state.to=to.value; return navigate('usage');},'primary')); box.append(filters);
-  const query=new URLSearchParams({period:state.period}); if(state.period==='custom'){query.set('from',state.from);query.set('to',state.to);}
+  const query=new URLSearchParams({period:state.period,timeline:'1'}); if(state.period==='custom'){query.set('from',state.from);query.set('to',state.to);}
   const result=await api('/usage?'+query); const rows=result.rows || [];
-  const wrap = el('div');
+  const wrap = el('div',null,'usage-view');
   const data = el('div');
   data.dataset.refreshData = '';
-  const periodLabel = `${result.from || ''} — ${result.to || ''}`;
-  data.append(usageCards(rows),...usagePanels(rows,periodLabel));
+  const periodLabel = result.from && result.to ? `${result.from} — ${result.to}` : '';
+  const trend = usageTrendIndex(result.timeline,rows,state.config);
+  const charts = el('div',null,'dashboard-charts');
+  const details = {key:el('div'),model:el('div')};
+  const addChart = mode => usageTrendPanel(trend,mode,state.usageTrendFilters[mode],selected => {
+    details[mode].replaceChildren(usagePanel(filteredUsageRows(rows,mode,selected),mode,periodLabel));
+  });
+  charts.append(addChart('key'),addChart('model'));
+  data.append(usageCards(rows),charts,details.key,details.model);
   wrap.append(box,data);
   return wrap;
 }
-function usagePanels(rows,periodLabel='') {
-  return [['key','按密钥统计'],['model','按模型统计']].map(([mode,title]) => {
-    const details = panel(title);
-    if (periodLabel) details.append(el('p',periodLabel,'muted'));
-    const groups = usageGroups(rows,mode).sort((a,b) => a.name.localeCompare(b.name,'zh-CN') || a.id.localeCompare(b.id,'zh-CN'));
-    details.append(usageTable(groups,mode,{expanded:state.expandedUsage[mode]}));
-    return details;
+function filteredUsageRows(rows,mode,selected) {
+  if (selected === null) return rows;
+  if (mode === 'model') return rows.filter(row => row.key_id === selected);
+  return rows.flatMap(row => {
+    const model = row.models?.length ? row.models.find(item => (item.model || '') === selected) : selected === '' ? row : null;
+    return model ? [{...model,key_id:row.key_id,key_name:row.key_name,models:[model]}] : [];
   });
+}
+function usagePanel(rows,mode,periodLabel='') {
+  const details = panel(mode === 'key' ? '按密钥统计' : '按模型统计');
+  if (periodLabel) details.append(el('p',periodLabel,'muted'));
+  const groups = usageGroups(rows,mode).sort((a,b) => a.name.localeCompare(b.name,'zh-CN') || a.id.localeCompare(b.id,'zh-CN'));
+  details.append(usageTable(groups,mode,{expanded:state.expandedUsage[mode],showKeyID:false}));
+  return details;
+}
+function usagePanels(rows) {
+  return ['key','model'].map(mode => usagePanel(rows,mode));
 }
 async function logsPage(page, includeFilters=false) {
   const generation = state.generation;
@@ -1521,11 +1564,25 @@ function secretVaultPage(settings, keys) {
   days.querySelector('input').max = '3650';
   const globalSave = el('button','保存全局设置','primary');
   globalSave.type = 'submit';
-  globalForm.append(toggle,days,el('p','全局关闭时，即使某个 Key 设为开启，保险库也不会为其生效。','muted'),globalSave);
+  const promptBox = field('vault-prompt','脱敏后注入的提示词',settings.prompt,{textarea:true,required:true,help:'只在请求包含有效凭证引用时注入。提示词只指导模型，不能授予工具权限；不要在此填写真实凭证。'});
+  const promptInput = promptBox.querySelector('textarea');
+  promptInput.rows = 9;
+  const restorePrompt = button('恢复默认提示词',async () => {
+    if (restorePrompt.disabled || !confirm('确定恢复并保存默认提示词？当前自定义内容和未保存的提示词修改将被替换，其他设置不受影响。')) return;
+    saving = true;
+    updateControls();
+    try {
+      settings = await api('/secret-vault','PUT',{restore_prompt:true});
+      if (current()) { promptInput.value = settings.prompt; notice('已恢复默认提示词'); }
+    } catch (e) { if (current()) notice(e.message,true); }
+    finally { saving = false; updateControls(); }
+  });
+  globalForm.append(toggle,days,el('p','全局关闭时，即使某个 Key 设为开启，保险库也不会为其生效。','muted'),promptBox,actions(globalSave,restorePrompt));
   globalPanel.append(globalForm);
 
   const entriesPanel = panel('按下游 Key 查看记录');
-  const selector = field('vault-key','下游 Key','',{options:[['','请选择下游 Key'], ...keys.map(key => [key.id,`${key.name || key.id} (${key.id})`])]});
+  const keyLabels = new Map(keys.map(key => [key.id,`${key.name || key.id} (${key.id})`]));
+  const selector = field('vault-key','下游 Key','',{options:[['','全部下游 Key'], ...keyLabels]});
   const key = selector.querySelector('select');
   const modeField = field('vault-mode','保险库模式','inherit',{options:[['inherit','继承全局设置'],['on','开启'],['off','关闭']]});
   const mode = modeField.querySelector('select');
@@ -1551,11 +1608,52 @@ function secretVaultPage(settings, keys) {
   });
   const clear = button('清空此 Key 的记录',async () => {
     if (!key.value || clear.disabled || !confirm(`确定清空「${selectedLabel()}」的所有占位符记录？此操作不可撤销。`)) return;
-    await removeEntry({clear:true});
+    await removeEntry(key.value,{clear:true});
   },'danger');
-  entriesPanel.append(selector,modeField,effective,actions(modeSave,clear),
+  const keyActions = actions(modeSave,clear);
+  entriesPanel.append(selector,modeField,effective,keyActions,
     el('p','只显示脱敏原值和完整占位符，每个 Key 最多列出 256 条。删除后，相应占位符无法再用于还原。','muted'), entries);
-  view.append(globalPanel, entriesPanel);
+  const toolPanel = panel('Agent 工具授权');
+  const toolRows = el('div');
+  const addGrant = button('添加工具授权',() => editGrant());
+  toolPanel.append(
+    el('p','在 Agent 的 MCP 客户端配置 Streamable HTTP 地址：网关 API 基址加 /v1/vault/mcp。使用同一个下游 Key 的 Bearer 认证，不要把它写进提示词。','muted'),
+    el('p','每条授权绑定一个已有凭证引用和一个固定 HTTPS GET 端点。只添加可信的、明确用于只读检查的目标；工具只返回 HTTP 状态。','muted'),
+    addGrant,toolRows
+  );
+  const grantFields = old => [
+    field('grant-key','下游 Key',old?.key_id || '',{required:true,options:[['','请选择'], ...keyLabels]}),
+    field('grant-name','MCP 工具名称',old?.name,{required:true,placeholder:'check_service',help:'以小写英文字母开头，仅允许小写字母、数字和下划线，最多 48 个字符。'}),
+    field('grant-token','凭证引用',old?.credential_ref,{required:true,help:'从下方记录复制完整占位符，不要填写真实凭证。'}),
+    field('grant-url','固定 HTTPS GET 地址',old?.url,{required:true,type:'url',placeholder:'https://api.example.com/status',help:'真实凭证将作为 Bearer 认证发送给此信任端点。禁止查询参数、片段和跳转。'})
+  ];
+  const renderGrants = () => toolRows.replaceChildren(table(['工具','下游 Key','固定地址','操作'],(settings.tool_grants || []).map((grant,index) => [
+    grant.name,keyLabels.get(grant.key_id) || grant.key_id,el('code',grant.url),actions(
+      button('编辑',() => editGrant(index)),
+      button('撤销',async () => {
+        if (saving || deleting || !confirm(`确定撤销工具「${grant.name}」的此条授权？`)) return;
+        await saveGrants((settings.tool_grants || []).filter(item => item.key_id !== grant.key_id || item.name !== grant.name));
+      },'danger')
+    )
+  ])));
+  async function saveGrants(grants) {
+    saving = true;
+    updateControls();
+    try {
+      settings = await api('/secret-vault','PUT',{tool_grants:grants});
+      if (current()) { renderGrants(); notice('工具授权已保存'); }
+    } finally { saving = false; updateControls(); }
+  }
+  function editGrant(index) {
+    if (saving || deleting) return;
+    editor(index === undefined ? '添加工具授权' : '编辑工具授权',grantFields(settings.tool_grants?.[index]),async () => {
+      const grants = [...(settings.tool_grants || [])];
+      grants[index ?? grants.length] = {key_id:value('grant-key'), name:value('grant-name').trim(), credential_ref:value('grant-token').trim(), url:value('grant-url').trim()};
+      await saveGrants(grants);
+    });
+  }
+  renderGrants();
+  view.append(globalPanel, toolPanel, entriesPanel);
 
   function updateEffective() {
     effective.textContent = !key.value ? '' : `当前生效状态：${settings.enabled && configuredMode(key.value) !== 'off' ? '开启' : '关闭'}`;
@@ -1564,10 +1662,12 @@ function secretVaultPage(settings, keys) {
     key.disabled = deleting || saving;
     mode.disabled = !key.value || key.disabled;
     modeSave.disabled = mode.disabled;
-    globalSave.disabled = saving || deleting;
+    globalSave.disabled = restorePrompt.disabled = addGrant.disabled = saving || deleting;
+    promptInput.disabled = saving || deleting;
     clear.disabled = mode.disabled || loading || count === 0;
   }
   function renderMode() {
+    modeField.hidden = effective.hidden = keyActions.hidden = !key.value;
     mode.value = configuredMode(key.value);
     updateControls();
     updateEffective();
@@ -1576,34 +1676,35 @@ function secretVaultPage(settings, keys) {
     request?.abort();
     const id = key.value;
     count = 0;
-    loading = Boolean(id);
+    loading = true;
     updateControls();
-    entries.replaceChildren(el('p',id ? '正在读取记录…' : '选择下游 Key 后查看记录。','muted'));
-    if (!id) return;
+    entries.replaceChildren(el('p','正在读取记录…','muted'));
     const controller = request = new AbortController();
+    const query = id ? `?${new URLSearchParams({key_id:id})}` : '';
     try {
-      const result = await api(`/secret-vault/entries?${new URLSearchParams({key_id:id})}`,'GET',undefined,controller.signal);
+      const result = await api(`/secret-vault/entries${query}`,'GET',undefined,controller.signal);
       if (request !== controller || !current()) return;
       count = result.entries.length;
       const formatTime = timestamp => timestamp ? new Date(timestamp).toLocaleString('zh-CN') : '—';
-      entries.replaceChildren(table(['脱敏原值','完整占位符','最后使用','过期时间','操作'], result.entries.map(row => [
-        row.mask, el('code',row.token), formatTime(row.last_used_at), formatTime(row.expires_at),
-        button('删除',async () => {
-          if (deleting || saving || key.value !== id || !confirm(`确定删除「${selectedLabel()}」的这条占位符记录？此操作不可撤销。`)) return;
-          await removeEntry({token:row.token});
-        },'danger')
-      ])));
+      entries.replaceChildren(table(['下游 Key','脱敏原值','完整占位符','最后使用','过期时间','操作'], result.entries.map(row => {
+        const label = keyLabels.get(row.key_id) || row.key_id;
+        return [label,row.mask,el('code',row.token),formatTime(row.last_used_at),formatTime(row.expires_at),
+          button('删除',async () => {
+            if (deleting || saving || request !== controller || !confirm(`确定删除「${label}」的这条占位符记录？此操作不可撤销。`)) return;
+            await removeEntry(row.key_id,{token:row.token});
+          },'danger')];
+      })));
     } catch (e) {
       if (request === controller && current()) entries.replaceChildren(el('p',e.message,'error'));
     } finally {
       if (request === controller) { loading = false; updateControls(); }
     }
   }
-  async function removeEntry(action) {
+  async function removeEntry(id,action) {
     deleting = true;
     updateControls();
     try {
-      await api('/secret-vault/entries','DELETE',{key_id:key.value,...action});
+      await api('/secret-vault/entries','DELETE',{key_id:id,...action});
       if (current()) { notice(action.clear ? '此 Key 的记录已清空' : '记录已删除'); await loadEntries(); }
     } catch (e) { if (current()) notice(e.message,true); }
     finally { deleting = false; updateControls(); }
@@ -1614,8 +1715,10 @@ function secretVaultPage(settings, keys) {
     saving = true;
     updateControls();
     try {
-      settings = await api('/secret-vault','PUT',{enabled:toggle.querySelector('input').checked,days:days.querySelector('input').valueAsNumber});
-      if (current()) { updateEffective(); notice('全局设置已保存'); await loadEntries(); }
+      const payload = {enabled:toggle.querySelector('input').checked,days:days.querySelector('input').valueAsNumber};
+      if (promptInput.value !== settings.prompt) payload.prompt = promptInput.value;
+      settings = await api('/secret-vault','PUT',payload);
+      if (current()) { promptInput.value = settings.prompt; renderGrants(); updateEffective(); notice('全局设置已保存'); await loadEntries(); }
     } catch (e) { if (current()) notice(e.message,true); }
     finally { saving = false; updateControls(); }
   });
@@ -1662,6 +1765,17 @@ async function refreshData() {
   }
 }
 
+function finishNavigation() {
+  navigating = false;
+  $('content').removeAttribute('aria-busy');
+  $('refresh').removeAttribute('aria-disabled');
+}
+function openPage(page) {
+  if (state.page === page) return;
+  const loading = navigate(page);
+  $('page-title').focus();
+  return loading;
+}
 async function navigate(page,{refreshLogFilters=false}={}){
   navigating = true;
   if (!Object.hasOwn(pages,page)) page='dashboard';
@@ -1671,8 +1785,17 @@ async function navigate(page,{refreshLogFilters=false}={}){
   const generation=++state.generation; notice();
   hideBubble();
   $('page-title').textContent=pages[page][0]; $('page-subtitle').textContent=pages[page][1];
-  $('nav').querySelectorAll('button').forEach(b=>{b.classList.toggle('active',b.dataset.page===page);});
-  $('content').replaceChildren(el('p','加载中…','muted'));
+  $('nav').querySelectorAll('button[data-page]').forEach(b=>{
+    const current = b.dataset.page === page;
+    b.classList.toggle('active',current);
+    if (current) {
+      b.setAttribute('aria-current','page');
+      $('page-section').textContent = b.closest('.nav-group').querySelector('.nav-label').textContent;
+    } else b.removeAttribute('aria-current');
+  });
+  $('refresh').setAttribute('aria-disabled','true');
+  $('content').setAttribute('aria-busy','true');
+  $('content').replaceChildren(el('p','正在加载…','panel page-loading'));
   try {
     if (page === 'ip-access') {
       const node = await ipAccessPage();
@@ -1701,11 +1824,11 @@ async function navigate(page,{refreshLogFilters=false}={}){
     const node=await (page==='dashboard'?dashboard():page==='usage'?usagePage():isLogPage?logsPage(page,includeLogFilters):page==='settings'?settingsPage():listPage(page));
     if(generation===state.generation)$('content').replaceChildren(node);
   } catch(e){if(generation===state.generation){$('content').replaceChildren();notice(e.message,true);}}
-  finally { if (generation === state.generation) navigating = false; }
+  finally { if (generation === state.generation) finishNavigation(); }
 }
 $('login-form').addEventListener('submit',async e=>{e.preventDefault();const b=e.currentTarget.querySelector('button');b.disabled=true;$('login-error').textContent='';try{await api('/login','POST',{password:$('password').value});showApp();}catch(e){$('login-error').textContent=e.message;}finally{b.disabled=false;}});
 $('logout').addEventListener('click',async()=>{try{await api('/logout','POST');showLogin();}catch(e){notice(e.message,true);}});
-const mobileNav = window.matchMedia('(max-width:760px)');
+const mobileNav = window.matchMedia('(max-width:767px)');
 const navToggle = $('nav-toggle');
 const sidebarMenu = $('sidebar-menu');
 const navBackdrop = $('nav-backdrop');
@@ -1713,10 +1836,19 @@ const isMenuOpen = () => navToggle.getAttribute('aria-expanded') === 'true';
 function setMenuOpen(open, restoreFocus=false) {
   const expanded = open && mobileNav.matches;
   navToggle.setAttribute('aria-expanded', String(expanded));
+  sidebarMenu.classList.toggle('is-open',expanded);
   navBackdrop.hidden = !expanded;
-  if (restoreFocus && mobileNav.matches) navToggle.focus();
+  for (const region of document.querySelectorAll('#workspace-main,.console-footer')) region.inert = expanded;
+  if (expanded) sidebarMenu.querySelector('[aria-current=page]')?.focus();
+  else if (restoreFocus && mobileNav.matches) navToggle.focus();
 }
 navToggle.addEventListener('click', () => setMenuOpen(!isMenuOpen()));
+$('app').addEventListener('click', e => {
+  const shortcut = e.target.closest('[data-open-page]');
+  if (!shortcut) return;
+  if (shortcut.dataset.openPage === state.page) $('page-title').focus();
+  else void openPage(shortcut.dataset.openPage);
+});
 navBackdrop.addEventListener('click', () => setMenuOpen(false, true));
 mobileNav.addEventListener('change', () => setMenuOpen(false, sidebarMenu.contains(document.activeElement)));
 document.addEventListener('keydown', e => {
@@ -1730,10 +1862,11 @@ document.addEventListener('focusin', e => {
 $('nav').addEventListener('click', e => {
   const b = e.target.closest('button[data-page]');
   if (!b) return;
-  if (isMenuOpen()) setMenuOpen(false, true);
-  navigate(b.dataset.page);
+  if (isMenuOpen()) setMenuOpen(false, state.page === b.dataset.page);
+  void openPage(b.dataset.page);
 });
 $('refresh').addEventListener('click',() => {
+  if (navigating) return;
   if (state.page === 'circuit-breaker' && $('circuit-history')) void refreshCircuitHistory();
   else void navigate(state.page,{refreshLogFilters:true});
 });

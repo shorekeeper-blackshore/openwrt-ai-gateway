@@ -185,6 +185,11 @@ func credential(r *http.Request, p protocol.Protocol) string {
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p, model, stream, list, ok := match(r)
+	vaultMCP := r.URL.Path == "/v1/vault/mcp"
+	if vaultMCP {
+		ok = true // Reuse the normal downstream Key and IP access checks.
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	status := 500
 	if list {
 		w.Header().Set("Cache-Control", "private, no-store")
@@ -263,6 +268,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rejectEarly(401, "auth", "API key has expired")
 		return
 	}
+	if vaultMCP {
+		h.serveVaultMCP(w, r, key)
+		return
+	}
 	record := h.record
 	var usage protocol.Usage
 	var downstreamReasoning, upstreamReasoning, channel string
@@ -337,6 +346,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer h.releaseSlot()
 	protected, protectDiagnostics := h.secretPolicy(key)
+	if protected == nil && protectDiagnostics {
+		rejectDownstream(http.StatusServiceUnavailable, "secret_vault", "Secret vault is unavailable; request was not sent")
+		return
+	}
 	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequest))
 	if err != nil {
 		var maxErr *http.MaxBytesError
@@ -482,12 +495,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	original := b
-	redacted := false
 	if protected != nil {
 		var redactErr error
 		b, redactErr = protected.redactPayload(p, b)
-		redacted = redactErr == nil && len(protected.allowed) > 0
+		if redactErr != nil {
+			rejectDownstream(http.StatusBadRequest, "secret_vault", "Request could not be protected and was not sent")
+			return
+		}
 	}
 	scope := key.Digest + "\x00" + c.ID + "\x00" + route.ID + "\x00" + route.UpstreamModel
 	options := protocol.RequestOptions{
@@ -498,13 +512,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		OnReasoningMapped: func(diag protocol.ReasoningBudgetDiagnostic) { reasoningBudget = diag },
 	}
 	b, err = protocol.ConvertRequest(p, upstream, b, options)
-	if err != nil && redacted {
-		// Retry local conversion only. No request has been sent upstream yet.
-		clear(protected.allowed)
-		reasoningBudget = info.ReasoningBudget
-		b, err = protocol.ConvertRequest(p, upstream, original, options)
-	}
 	if err != nil {
+		if protected != nil {
+			rejectDownstream(http.StatusBadRequest, "request_conversion", "Protected request could not be converted and was not sent")
+			return
+		}
 		captureDownstream("request_conversion", "Request could not be converted for the upstream protocol")
 		var apiErr *protocol.APIError
 		if errors.As(err, &apiErr) {
@@ -513,6 +525,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(400, err.Error())
 		}
 		return
+	}
+	if protected != nil && len(protected.allowed) > 0 {
+		b, err = injectSecretPrompt(upstream, b, protected.prompt)
+		if err != nil {
+			rejectDownstream(http.StatusBadRequest, "secret_prompt", "Vault guidance could not be applied and request was not sent")
+			return
+		}
 	}
 	if stream && upstream == protocol.OpenAIChat && strings.Contains(c.BaseURL, "api.openai.com") {
 		b = enableChatUsage(b)

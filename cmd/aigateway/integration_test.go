@@ -201,6 +201,45 @@ func TestManagementAndStreamingUsage(t *testing.T) {
 	requireUsage("30d")
 	date := time.Now().UTC().Format("2006-01-02")
 	requireUsage("custom&from=" + date + "&to=" + date)
+	if raw := call("GET", "/api/admin/usage", nil, 200); bytes.Contains(raw, []byte(`"timeline"`)) {
+		t.Fatalf("timeline must be opt-in: %s", raw)
+	}
+	for _, tc := range []struct {
+		period, granularity string
+		buckets             int
+	}{{"today", "hour", 24}, {"custom&from=" + time.Now().UTC().AddDate(0, 0, -2).Format("2006-01-02") + "&to=" + date, "hour", 72}, {"7d", "day", 7}} {
+		raw := call("GET", "/api/admin/usage?timeline=1&period="+tc.period+"&key_id="+key["id"], nil, 200)
+		if bytes.Contains(raw, []byte(`"unavailable_buckets"`)) {
+			t.Fatalf("available buckets should omit unavailable_buckets: %s", raw)
+		}
+		var out struct {
+			Rows     []admin.UsageTotal  `json:"rows"`
+			From     string              `json:"from"`
+			To       string              `json:"to"`
+			Timeline admin.UsageTimeline `json:"timeline"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil || len(out.Rows) != 1 || out.Rows[0].TotalTokens != 12 || out.From == "" || out.To != date || out.Timeline.Granularity != tc.granularity || len(out.Timeline.Buckets) != tc.buckets || len(out.Timeline.Rows) != 1 {
+			t.Fatalf("unexpected timeline: %s (%v)", raw, err)
+		}
+		row := out.Timeline.Rows[0]
+		if row.KeyID != key["id"] || row.KeyName != "Example" || row.Model != "demo" || row.TotalTokens != "12" || !strings.HasPrefix(row.Time, date) {
+			t.Fatalf("unexpected timeline row: %+v", row)
+		}
+	}
+	tomorrow := time.Now().UTC().AddDate(0, 0, 1).Format("2006-01-02")
+	raw = call("GET", "/api/admin/usage?timeline=1&period=custom&from="+date+"&to="+tomorrow, nil, 200)
+	var withFuture struct {
+		Rows     []admin.UsageTotal  `json:"rows"`
+		Timeline admin.UsageTimeline `json:"timeline"`
+	}
+	if err := json.Unmarshal(raw, &withFuture); err != nil || len(withFuture.Rows) != 1 || withFuture.Rows[0].TotalTokens != 12 || withFuture.Timeline.Granularity != "hour" || len(withFuture.Timeline.Buckets) != 48 || len(withFuture.Timeline.UnavailableBuckets) != 24 || len(withFuture.Timeline.Rows) != 1 {
+		t.Fatalf("unexpected timeline spanning into the future: %s (%v)", raw, err)
+	}
+	for i, label := range withFuture.Timeline.UnavailableBuckets {
+		if label != withFuture.Timeline.Buckets[24+i] || !strings.HasPrefix(label, tomorrow) {
+			t.Fatalf("future gap %q does not match its bucket", label)
+		}
+	}
 	log := call("GET", "/api/admin/logs?key_id="+key["id"], nil, 200)
 	if !bytes.Contains(log, []byte(`"total_tokens":12`)) || !bytes.Contains(log, []byte(`"ip":"192.0.2.1"`)) || bytes.Contains(log, []byte(key["key"])) {
 		t.Fatalf("unexpected log %s", log)

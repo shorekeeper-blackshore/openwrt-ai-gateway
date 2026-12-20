@@ -105,12 +105,13 @@ type Policy struct {
 // Ledger is a transactional BoltDB-backed meter. Multiple Ledger instances
 // must not open the same path concurrently (BoltDB enforces this at the file level).
 type Ledger struct {
-	mu               sync.Mutex
-	db               *bolt.DB
-	loc              *time.Location
-	policy           Policy
-	reserved         map[string]int64
-	quotaWriteFailed error
+	mu                   sync.Mutex
+	db                   *bolt.DB
+	loc                  *time.Location
+	policy               Policy
+	reserved             map[string]int64
+	quotaWriteFailed     error
+	hourlyRepairAttempts map[string]time.Time
 }
 
 const ledgerHistoryDays = 400
@@ -136,7 +137,7 @@ func OpenLedger(path string, loc *time.Location) (*Ledger, error) {
 	}
 	l := &Ledger{db: db, loc: loc, policy: Policy{MaxBytes: ledgerDefaultBytes, MaxAge: ledgerDefaultAge, UpstreamErrorMaxBytes: defaultUpstreamErrorMaxBytes}}
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, name := range [][]byte{ledgerLogs, ledgerAggregates, ledgerMeta} {
+		for _, name := range [][]byte{ledgerLogs, ledgerAggregates, ledgerMeta, ledgerHours} {
 			if _, e := tx.CreateBucketIfNotExists(name); e != nil {
 				return e
 			}
@@ -203,6 +204,12 @@ func OpenLedger(path string, loc *time.Location) (*Ledger, error) {
 			if err := tx.Bucket(ledgerMeta).Put(ledgerLogBytes, logKey(n)); err != nil {
 				return err
 			}
+		}
+		if err := pruneHours(tx.Bucket(ledgerHours), hourlyCutoff(time.Now(), l.loc)); err != nil {
+			return err
+		}
+		if err := l.backfillHours(tx, time.Now(), nil); err != nil {
+			return err
 		}
 		return initUpstreamErrors(tx, uint64(l.policy.UpstreamErrorMaxBytes))
 	})
@@ -355,7 +362,7 @@ func addLifetimeTokens(b *bolt.Bucket, key []byte, delta int64) error {
 	return b.Put(key, logKey(uint64(next)))
 }
 
-// Add atomically updates the daily and lifetime aggregates and any retained log.
+// Add atomically updates the usage and lifetime aggregates and any retained log.
 func (l *Ledger) Add(e Entry) error {
 	return l.AddWithUpstreamError(e, nil)
 }
@@ -421,6 +428,14 @@ func (l *Ledger) ReserveQuota(keyID string, limit, estimate int64) (func(Entry, 
 		}
 		return err
 	}, nil
+}
+
+// usageModel keeps unattributed requests even when a model identifier is invalid.
+func usageModel(model string) string {
+	if len(model) > 128 || strings.ContainsRune(model, '\x00') {
+		return ""
+	}
+	return model
 }
 
 func (l *Ledger) addLocked(e Entry, failure *UpstreamFailure) error {
@@ -509,12 +524,7 @@ func (l *Ledger) addLocked(e Entry, failure *UpstreamFailure) error {
 			return err
 		}
 		mb := tx.Bucket(ledgerModels)
-		model := e.Model
-		// Gateway route IDs are bounded. Unattributed requests still count if a
-		// caller supplies an oversized or invalid model identifier.
-		if len(model) > 128 || strings.ContainsRune(model, '\x00') {
-			model = ""
-		}
+		model := usageModel(e.Model)
 		mk := modelAggregateKey(date, e.KeyID, model)
 		ma := Aggregate{KeyID: e.KeyID, KeyName: a.KeyName, Date: date, Model: model}
 		if old := mb.Get(mk); old != nil {
@@ -538,7 +548,10 @@ func (l *Ledger) addLocked(e Entry, failure *UpstreamFailure) error {
 		if err != nil {
 			return err
 		}
-		return mb.Put(mk, raw)
+		if err := mb.Put(mk, raw); err != nil {
+			return err
+		}
+		return l.addHour(tx.Bucket(ledgerHours), e, date, a.KeyName, model, now)
 	})
 }
 
@@ -631,41 +644,62 @@ func (l *Ledger) QueryUsage(from, to time.Time) []Aggregate {
 // QueryUsageWithModels returns key/day totals and model/day breakdown from one
 // Bolt snapshot. Model=="" denotes legacy totals that cannot be attributed safely.
 func (l *Ledger) QueryUsageWithModels(from, to time.Time) (totals, models []Aggregate) {
+	totals, models, _ = l.queryUsage(from, to, false)
+	return
+}
+
+// QueryUsageWithTimeline reads daily totals and the timeline from one snapshot.
+func (l *Ledger) QueryUsageWithTimeline(from, to time.Time) ([]Aggregate, []Aggregate, UsageTimeline) {
+	return l.queryUsage(from, to, true)
+}
+
+func (l *Ledger) queryUsage(from, to time.Time, includeTimeline bool) (totals, models []Aggregate, timeline UsageTimeline) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	totals, models = []Aggregate{}, []Aggregate{}
+	if includeTimeline {
+		timeline = UsageTimeline{Granularity: "day", Buckets: []string{}, Rows: []Aggregate{}}
+	}
 	if l.db == nil {
 		return
 	}
-	start, end := from.In(l.loc).Format("2006-01-02"), to.In(l.loc).Format("2006-01-02")
-	if start > end {
+	firstDay, lastDay := civilDate(from.In(l.loc)), civilDate(to.In(l.loc))
+	if firstDay.After(lastDay) {
 		return
 	}
-	_ = l.db.View(func(tx *bolt.Tx) error {
+	start, end := firstDay.Format(usageDateLayout), lastDay.Format(usageDateLayout)
+	lastKey := append([]byte(end), 1)
+	err := l.db.View(func(tx *bolt.Tx) error {
 		for _, pair := range []struct {
 			bucket *bolt.Bucket
 			out    *[]Aggregate
 		}{{tx.Bucket(ledgerAggregates), &totals}, {tx.Bucket(ledgerModels), &models}} {
-			if pair.bucket == nil {
-				continue
-			}
-			if err := pair.bucket.ForEach(func(_, v []byte) error {
+			c := pair.bucket.Cursor()
+			for k, v := c.Seek([]byte(start)); k != nil && bytes.Compare(k, lastKey) < 0; k, v = c.Next() {
 				var a Aggregate
 				if err := json.Unmarshal(v, &a); err != nil {
 					return err
 				}
-				if a.Date >= start && a.Date <= end {
-					*pair.out = append(*pair.out, a)
-				}
-				return nil
-			}); err != nil {
-				return err
+				*pair.out = append(*pair.out, a)
 			}
+		}
+		// Compare civil dates, not elapsed local time across DST transitions.
+		if includeTimeline && !lastDay.After(firstDay.AddDate(0, 0, 2)) {
+			timeline = l.hourlyTimeline(tx, firstDay, lastDay, totals, models)
 		}
 		return nil
 	})
 	sortAggregates(totals, false)
 	sortAggregates(models, true)
+	if err == nil && timeline.Granularity == "hour" && l.retryHourlyBackfill(timeline, totals, time.Now()) {
+		_ = l.db.View(func(tx *bolt.Tx) error {
+			timeline = l.hourlyTimeline(tx, firstDay, lastDay, totals, models)
+			return nil
+		})
+	}
+	if includeTimeline && timeline.Granularity != "hour" {
+		timeline = dailyTimeline(firstDay, lastDay, totals, models)
+	}
 	return
 }
 
@@ -693,7 +727,7 @@ func (l *Ledger) SeedKeyNames(names map[string]string) error {
 		return errors.New("meter: ledger closed")
 	}
 	return l.db.Update(func(tx *bolt.Tx) error {
-		for _, bucket := range []*bolt.Bucket{tx.Bucket(ledgerAggregates), tx.Bucket(ledgerModels)} {
+		for _, bucket := range []*bolt.Bucket{tx.Bucket(ledgerAggregates), tx.Bucket(ledgerModels), tx.Bucket(ledgerHours)} {
 			if bucket == nil {
 				continue
 			}
@@ -725,8 +759,8 @@ func (l *Ledger) SeedKeyNames(names map[string]string) error {
 	})
 }
 
-// ClearUsage deletes displayed key and model aggregates only. Request logs and
-// lifetime quota counters are intentionally retained.
+// ClearUsage deletes daily and hourly usage. Request logs and lifetime quota
+// counters are retained. The return count is the number of daily rows deleted.
 func (l *Ledger) ClearUsage() (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -735,27 +769,19 @@ func (l *Ledger) ClearUsage() (int, error) {
 	}
 	n := 0
 	err := l.db.Update(func(tx *bolt.Tx) error {
-		for _, name := range [][]byte{ledgerAggregates, ledgerModels} {
-			b := tx.Bucket(name)
-			if b == nil {
-				continue
+		for i, name := range [][]byte{ledgerAggregates, ledgerModels, ledgerHours} {
+			if i < 2 {
+				n += tx.Bucket(name).Stats().KeyN
 			}
-			if err := b.ForEach(func(k, _ []byte) error {
-				if k != nil {
-					n++
-				}
-				return nil
-			}); err != nil {
+			if err := tx.DeleteBucket(name); err != nil {
 				return err
 			}
-			c := b.Cursor()
-			for k, _ := c.First(); k != nil; k, _ = c.Next() {
-				if err := c.Delete(); err != nil {
-					return err
-				}
+			if _, err := tx.CreateBucket(name); err != nil {
+				return err
 			}
 		}
-		return nil
+		meta := tx.Bucket(ledgerMeta)
+		return meta.Put(hourlyBackfillAfterID, bytes.Clone(meta.Get(ledgerSequence)))
 	})
 	return n, err
 }
@@ -866,7 +892,7 @@ func (l *Ledger) SetPolicy(p Policy) error {
 	return nil
 }
 
-// Prune applies age, logical log-byte budget and 400-day aggregate retention.
+// Prune applies log retention and the daily and hourly aggregate retention windows.
 func (l *Ledger) Prune() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -957,7 +983,7 @@ func (l *Ledger) pruneLocked(now time.Time, policy Policy) error {
 				return err
 			}
 		}
-		return nil
+		return pruneHours(tx.Bucket(ledgerHours), hourlyCutoff(now, l.loc))
 	})
 }
 

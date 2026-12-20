@@ -71,15 +71,46 @@ func toMeterFailure(f *gateway.UpstreamFailure) *meter.UpstreamFailure {
 }
 
 func (m *metrics) Usage(keyID string, from, to time.Time) []admin.UsageTotal {
-	results := make(map[string]admin.UsageTotal)
-	names := make(map[string]string)
-	for _, key := range m.config.Snapshot().Keys {
-		if keyID != "" && key.ID != keyID {
+	totals, models := m.ledger.QueryUsageWithModels(from, to)
+	return usageTotals(keyID, m.usageKeyNames(), totals, models)
+}
+
+func (m *metrics) UsageWithTimeline(keyID string, from, to time.Time) ([]admin.UsageTotal, admin.UsageTimeline) {
+	totals, models, timeline := m.ledger.QueryUsageWithTimeline(from, to)
+	names := m.usageKeyNames()
+	out := admin.UsageTimeline{
+		Granularity: timeline.Granularity, Buckets: timeline.Buckets,
+		UnavailableBuckets: timeline.UnavailableBuckets, Rows: []admin.UsageTimelineRow{},
+	}
+	for _, row := range timeline.Rows {
+		if keyID != "" && row.KeyID != keyID {
 			continue
 		}
+		name := names[row.KeyID]
+		if name == "" {
+			name = row.KeyName
+		}
+		if name == "" {
+			name = row.KeyID
+		}
+		out.Rows = append(out.Rows, admin.UsageTimelineRow{
+			Time: row.Date, KeyID: row.KeyID, KeyName: name, Model: row.Model,
+			TotalTokens: strconv.FormatInt(row.TotalTokens, 10),
+		})
+	}
+	return usageTotals(keyID, names, totals, models), out
+}
+
+func (m *metrics) usageKeyNames() map[string]string {
+	names := make(map[string]string)
+	for _, key := range m.config.Snapshot().Keys {
 		names[key.ID] = key.Name
 	}
-	totals, models := m.ledger.QueryUsageWithModels(from, to)
+	return names
+}
+
+func usageTotals(keyID string, names map[string]string, totals, models []meter.Aggregate) []admin.UsageTotal {
+	results := make(map[string]admin.UsageTotal)
 	for _, total := range totals {
 		if keyID != "" && total.KeyID != keyID {
 			continue

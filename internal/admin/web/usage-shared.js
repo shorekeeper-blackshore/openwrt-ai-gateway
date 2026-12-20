@@ -129,16 +129,16 @@
     return [...known.slice(0, Math.max(0, limit - unknown.length)), ...unknown.slice(0, limit)];
   }
 
-  function usageTable(groups, mode, {expanded = new Set(), limit = Infinity} = {}) {
+  function usageTable(groups, mode, {expanded = new Set(), limit = Infinity, showKeyID = true} = {}) {
     const byKey = mode === 'key';
-    const headings = [byKey ? '密钥名称 / 模型' : '模型 / 密钥名称', '密钥 ID', '请求', '输入 Token',
+    const headings = [byKey ? '密钥名称 / 模型' : '模型 / 密钥名称', ...(showKeyID ? ['密钥 ID'] : []), '请求', '输入 Token',
       '缓存命中', '缓存命中率', '输出 Token', '合计 Token', '用量未知请求'];
     const {wrapper, body} = makeTable(headings, byKey ? '按密钥统计' : '按模型统计', 'usage-table');
     if (!groups.length) noticeRow(body, '暂无用量数据', headings.length);
     for (const group of visibleUsageRows(groups, limit, !byKey)) {
       const hasChildren = Boolean(group.children?.length);
       const toggle = hasChildren ? element('button', '', 'usage-expand') : null;
-      const row = appendRow(body, [toggle || group.name, group.keyID || '—', ...metricCells(group.metrics)]);
+      const row = appendRow(body, [toggle || group.name, ...(showKeyID ? [group.keyID || '—'] : []), ...metricCells(group.metrics)]);
       if (!toggle) continue;
       toggle.type = 'button';
       let detailRows = [];
@@ -154,7 +154,7 @@
         let previous = row;
         for (const child of visibleUsageRows(group.children, limit, byKey)) {
           const name = element('span', `└ ${child.name}`, 'usage-child');
-          const detail = appendRow(body, [name, child.keyID || '—', ...metricCells(child.metrics)]);
+          const detail = appendRow(body, [name, ...(showKeyID ? [child.keyID || '—'] : []), ...metricCells(child.metrics)]);
           previous.after(detail);
           detailRows.push(detail);
           previous = detail;
