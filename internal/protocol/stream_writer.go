@@ -10,7 +10,6 @@ import (
 type streamBlock struct {
 	part
 	buffer            strings.Builder
-	textTail          string
 	index, callIndex  int
 	announced, closed bool
 }
@@ -23,7 +22,6 @@ type streamWriter struct {
 	started, terminal bool
 	usage             Usage
 	anthropicInput    anthropicInputUsage
-	restoreText       func(string) string
 	blocks            map[string]*streamBlock
 	order             []*streamBlock
 	calls, sequence   int
@@ -119,18 +117,6 @@ func (s *streamWriter) append(key string, delta part) error {
 			block.native = object{}
 		}
 		block.native["thoughtSignature"] = signature
-	}
-	if block.kind == "text" && s.restoreText != nil {
-		delta.value, block.textTail = hydrateStreamText(s.restoreText, block.textTail, delta.value, false)
-		if s.target != OpenAIResponses {
-			if !block.announced {
-				block.announced = true
-				if err := s.announce(block); err != nil {
-					return err
-				}
-			}
-			return s.emitDelta(block, delta.value)
-		}
 	}
 	previous := block.buffer.Len()
 	block.buffer.WriteString(delta.value)
@@ -253,15 +239,6 @@ func (s *streamWriter) closeBlock(block *streamBlock) error {
 	}
 	if !block.announced {
 		return upstreamPayload("provider tool call did not include a function name")
-	}
-	if tail := block.textTail; tail != "" {
-		block.textTail = ""
-		if s.target == OpenAIResponses {
-			block.buffer.WriteString(tail)
-		}
-		if err := s.emitDelta(block, tail); err != nil {
-			return err
-		}
 	}
 	block.closed = true
 	if block.kind == "call" && block.buffer.Len() == 0 {

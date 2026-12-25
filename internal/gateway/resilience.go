@@ -58,7 +58,7 @@ func (h *Handler) fallback(d config.Data, primary config.Model, p protocol.Proto
 				break
 			}
 			c, ok := routeChannel(d, m.ChannelID)
-			if !ok {
+			if !ok || c.Disabled {
 				break
 			}
 			a, blocked := h.circuits.admit(c.ID, time.Now())

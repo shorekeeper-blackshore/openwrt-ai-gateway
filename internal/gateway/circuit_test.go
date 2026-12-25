@@ -69,7 +69,7 @@ func TestCircuitBreakerFallback(t *testing.T) {
 		t.Fatalf("fallback traffic was not recorded: %+v", history[0])
 	}
 	last := records[len(records)-1]
-	if last.Model != "main" || last.Channel != "Secondary" || last.Status != http.StatusOK {
+	if last.Model != "backup" || last.Channel != "Secondary" || last.Status != http.StatusOK || !last.Known || last.Total != 2 {
 		t.Fatalf("unexpected record for fallback request: %+v", last)
 	}
 }

@@ -68,11 +68,6 @@ func ConvertStreamWithOptions(from, to Protocol, src io.Reader, dst io.Writer, m
 	reader := bufio.NewReader(src)
 	state := newStreamWriter(to, dst, model)
 	native := from == to
-	state.restoreText = opts.RestoreText
-	var hydrator *nativeStreamHydrator
-	if native && opts.RestoreText != nil {
-		hydrator = &nativeStreamHydrator{protocol: from, dst: dst, restore: opts.RestoreText, tails: map[streamTextKey]nativeTextTail{}, metadata: object{}}
-	}
 	var streamErr error
 	failFrame := func(frame sseFrame, incomplete bool, err error) (Usage, error) {
 		if opts.ObserveStreamFailure != nil {
@@ -96,14 +91,12 @@ func ConvertStreamWithOptions(from, to Protocol, src io.Reader, dst io.Writer, m
 				return failFrame(frame, false, upstreamPayload("invalid provider SSE JSON: "+err.Error()))
 			}
 		}
-		providerError := isErrorEvent(frame.event)
 		if data != nil {
 			state.updateUsage(from, data)
 			if err := streamError(from, frame.event, data); err != nil {
 				if !native || opts.ReturnStreamErrors {
 					return failFrame(frame, false, err)
 				}
-				providerError = true
 				streamErr = err
 			} else {
 				opts.observeReasoning(from, data)
@@ -111,15 +104,7 @@ func ConvertStreamWithOptions(from, to Protocol, src io.Reader, dst io.Writer, m
 		}
 		if native {
 			state.terminal = state.terminal || done || nativeStreamComplete(from, frame.event, data)
-			if hydrator != nil && !providerError {
-				err = hydrator.write(frame, data, done)
-			} else {
-				if hydrator != nil {
-					clear(hydrator.tails)
-				}
-				err = writeAndFlush(dst, frame.raw)
-			}
-			if err != nil {
+			if err := writeAndFlush(dst, frame.raw); err != nil {
 				return state.usage, err
 			}
 			continue
@@ -141,11 +126,6 @@ func ConvertStreamWithOptions(from, to Protocol, src io.Reader, dst io.Writer, m
 	if native {
 		if opts.ReturnStreamErrors && !state.terminal {
 			return failFrame(sseFrame{}, true, upstreamPayload("provider SSE ended before its terminal event"))
-		}
-		if hydrator != nil && len(hydrator.tails) != 0 {
-			if err := hydrator.flushMatching(nil); err != nil {
-				return state.usage, err
-			}
 		}
 		return state.usage, streamErr
 	}
@@ -293,18 +273,10 @@ func (s *streamWriter) consume(p Protocol, event string, data object) error {
 			}
 		case "response.output_text.delta":
 			return s.append(contentKey, part{kind: "text", value: text(data["delta"])})
-		case "response.output_text.done":
-			if s.restoreText != nil && s.blocks[contentKey] == nil {
-				return s.append(contentKey, part{kind: "text", value: text(data["text"])})
-			}
 		case "response.refusal.delta":
 			return s.append(contentKey, part{kind: "refusal", value: text(data["delta"])})
 		case "response.function_call_arguments.delta":
 			return s.append(key, part{kind: "call", value: text(data["delta"])})
-		case "response.content_part.added":
-			if block := obj(data["part"]); s.restoreText != nil && block["type"] == "output_text" && text(block["text"]) != "" {
-				return s.append(contentKey, part{kind: "text", value: text(block["text"])})
-			}
 		case "response.content_part.done":
 			block := obj(data["part"])
 			if s.blocks[contentKey] == nil {
@@ -410,7 +382,7 @@ func (s *streamWriter) consume(p Protocol, event string, data object) error {
 			if reason := text(candidate["finishReason"]); reason != "" {
 				s.finish = geminiFinish(reason)
 			}
-			for partIndex, entry := range array(obj(candidate["content"])["parts"]) {
+			for _, entry := range array(obj(candidate["content"])["parts"]) {
 				raw := obj(entry)
 				if flag(raw["thought"]) {
 					continue
@@ -426,8 +398,6 @@ func (s *streamWriter) consume(p Protocol, event string, data object) error {
 					key := "text"
 					if block.kind == "call" {
 						key = fmt.Sprintf("call.%d", len(s.order))
-					} else if s.restoreText != nil {
-						key = fmt.Sprintf("text.%d", partIndex)
 					}
 					if err := s.append(key, block); err != nil {
 						return err

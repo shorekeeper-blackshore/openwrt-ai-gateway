@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -17,10 +18,8 @@ import (
 
 	"aigateway/internal/config"
 	"aigateway/internal/protocol"
-	"aigateway/internal/secret"
 )
 
-const maxRequest = 8 << 20
 const maxResponse = 8 << 20
 
 type Record struct {
@@ -50,7 +49,6 @@ type Handler struct {
 	reserveQuota          func(string, int64, int64) (func(Record) error, error)
 	signatures            *protocol.SignatureCache
 	circuits              circuitBook
-	vault                 *secret.Vault
 }
 
 func New(store *config.Store, record func(Record) error, quota ...func(string, int64, int64) (func(Record) error, error)) *Handler {
@@ -185,11 +183,6 @@ func credential(r *http.Request, p protocol.Protocol) string {
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p, model, stream, list, ok := match(r)
-	vaultMCP := r.URL.Path == "/v1/vault/mcp"
-	if vaultMCP {
-		ok = true // Reuse the normal downstream Key and IP access checks.
-		w.Header().Set("Cache-Control", "no-store")
-	}
 	status := 500
 	if list {
 		w.Header().Set("Cache-Control", "private, no-store")
@@ -268,13 +261,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rejectEarly(401, "auth", "API key has expired")
 		return
 	}
-	if vaultMCP {
-		h.serveVaultMCP(w, r, key)
-		return
-	}
 	record := h.record
 	var usage protocol.Usage
-	var downstreamReasoning, upstreamReasoning, channel string
+	var downstreamReasoning, upstreamReasoning, channel, usedModel string
 	var reasoningBudget protocol.ReasoningBudgetDiagnostic
 	known := false
 	var upstreamStatus int
@@ -313,8 +302,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				model = ""
 			}
 		}
+		if usedModel == "" {
+			usedModel = model
+		}
 		if err := record(Record{
-			Time: start, IP: ip, KeyID: key.ID, KeyName: key.Name, Model: model, Protocol: string(p),
+			Time: start, IP: ip, KeyID: key.ID, KeyName: key.Name, Model: usedModel, Protocol: string(p),
 			Channel: channel, CachedInputTokens: usage.ReportedCachedInput(),
 			DownstreamReasoning: downstreamReasoning, UpstreamReasoning: upstreamReasoning,
 			ReasoningBudget: reasoningBudget,
@@ -345,16 +337,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer h.releaseSlot()
-	protected, protectDiagnostics := h.secretPolicy(key)
-	if protected == nil && protectDiagnostics {
-		rejectDownstream(http.StatusServiceUnavailable, "secret_vault", "Secret vault is unavailable; request was not sent")
-		return
+	requestBody := r.Body
+	limitMiB := snapshot.MaxRequestBodyMiB
+	if limitMiB > 0 {
+		requestBody = http.MaxBytesReader(w, requestBody, limitMiB<<20)
 	}
-	b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequest))
+	b, err := io.ReadAll(requestBody)
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
-			rejectDownstream(413, "request_body", "Request exceeds the size limit")
+			rejectDownstream(http.StatusRequestEntityTooLarge, "request_body", fmt.Sprintf("Request exceeds the size limit (%d MiB)", limitMiB))
 		} else {
 			if !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, context.Canceled) {
 				captureDownstream("request_body", "Cannot read request")
@@ -366,11 +358,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	info, err := protocol.InspectRequest(p, b)
 	if err != nil {
 		captureDownstream("request_validation", "Invalid request payload")
-		if protected != nil {
-			fail(400, "Invalid request payload")
-		} else {
-			fail(400, err.Error())
-		}
+		fail(400, err.Error())
 		return
 	}
 	downstreamReasoning = info.Reasoning
@@ -412,22 +400,37 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	primary := route
-	c, _ := routeChannel(snapshot, route.ChannelID)
-	attempt, blocked := h.circuits.admit(c.ID, time.Now())
-	if blocked != nil {
+	c, _ := routeChannel(snapshot, primary.ChannelID)
+	var attempt circuitAttempt
+	var blocked *CircuitEvent
+	if !c.Disabled {
+		attempt, blocked = h.circuits.admit(c.ID, time.Now())
+	}
+	if c.Disabled || blocked != nil {
+		primaryChannel := c
 		var ok bool
 		route, c, attempt, ok = h.fallback(snapshot, primary, p, b, info.RequiredCapabilities, stream, key.Digest)
 		if !ok {
-			h.circuits.track(blocked, "")
-			channel = blocked.Channel
-			const message = "Upstream circuit is open and no eligible fallback is available"
-			if r.Context().Err() == nil {
-				upstreamFailure = &UpstreamFailure{Stage: "circuit_open", Summary: message, Stream: stream}
+			if blocked != nil {
+				h.circuits.track(blocked, "")
 			}
-			failAPI(&protocol.APIError{Status: http.StatusServiceUnavailable, Code: "circuit_open", Message: message})
+			channel = strings.TrimSpace(primaryChannel.Name)
+			if channel == "" {
+				channel = primary.ChannelID
+			}
+			stage, message := "circuit_open", "Upstream circuit is open and no eligible fallback is available"
+			if primaryChannel.Disabled {
+				stage, message = "channel_disabled", "Upstream channel is disabled and no eligible fallback is available"
+			}
+			if r.Context().Err() == nil {
+				upstreamFailure = &UpstreamFailure{Stage: stage, Summary: message, Stream: stream}
+			}
+			failAPI(&protocol.APIError{Status: http.StatusServiceUnavailable, Code: stage, Message: message})
 			return
 		}
-		h.circuits.track(blocked, route.ID)
+		if blocked != nil {
+			h.circuits.track(blocked, route.ID)
+		}
 		w.Header().Set("X-AIGateway-Fallback-Model", route.ID)
 	}
 	var circuitSuccess bool
@@ -439,15 +442,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if channel == "" {
 		channel = route.ChannelID
 	}
-	upstream := map[string]protocol.Protocol{"chat": protocol.OpenAIChat, "responses": protocol.OpenAIResponses, "anthropic": protocol.AnthropicMessages, "gemini": protocol.Gemini}[c.Protocol]
+	upstream := upstreamProtocol(c)
 	var resp *http.Response
 	var upstreamHost string
 	var redact *strings.Replacer
 	captureFailure := func(stage, summary string, cause error, raw []byte, incomplete bool) {
-		if protectDiagnostics {
-			upstreamFailure = &UpstreamFailure{Stage: stage, Summary: summary, Protocol: string(upstream), Host: upstreamHost, Stream: stream}
-			return
-		}
 		if redact == nil {
 			redact = diagnosticRedactor(token, c.APIKey, c.BaseURL, c.ProxyURL)
 		}
@@ -495,14 +494,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if protected != nil {
-		var redactErr error
-		b, redactErr = protected.redactPayload(p, b)
-		if redactErr != nil {
-			rejectDownstream(http.StatusBadRequest, "secret_vault", "Request could not be protected and was not sent")
-			return
-		}
-	}
 	scope := key.Digest + "\x00" + c.ID + "\x00" + route.ID + "\x00" + route.UpstreamModel
 	options := protocol.RequestOptions{
 		Model: route.UpstreamModel, Stream: &stream,
@@ -513,10 +504,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	b, err = protocol.ConvertRequest(p, upstream, b, options)
 	if err != nil {
-		if protected != nil {
-			rejectDownstream(http.StatusBadRequest, "request_conversion", "Protected request could not be converted and was not sent")
-			return
-		}
 		captureDownstream("request_conversion", "Request could not be converted for the upstream protocol")
 		var apiErr *protocol.APIError
 		if errors.As(err, &apiErr) {
@@ -525,13 +512,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(400, err.Error())
 		}
 		return
-	}
-	if protected != nil && len(protected.allowed) > 0 {
-		b, err = injectSecretPrompt(upstream, b, protected.prompt)
-		if err != nil {
-			rejectDownstream(http.StatusBadRequest, "secret_prompt", "Vault guidance could not be applied and request was not sent")
-			return
-		}
 	}
 	if stream && upstream == protocol.OpenAIChat && strings.Contains(c.BaseURL, "api.openai.com") {
 		b = enableChatUsage(b)
@@ -577,10 +557,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			req.Header.Set("x-goog-api-key", c.APIKey)
 		}
 	}
-	if protected != nil {
-		protected.touchReferences(h.store)
-	}
 	stopHeaders := watchdog(upstreamHeadersLimit, func() { abort(errUpstreamHeaders) })
+	// The ledger groups by the route that actually handled the upstream request.
+	usedModel = route.ID
 	resp, err = h.client(c.ProxyURL).Do(req)
 	stopHeaders()
 	if err != nil {
@@ -612,9 +591,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	responseOptions := protocol.ResponseOptions{
 		Signatures: h.signatures, Scope: scope,
 		ObserveReasoning: func(level string) { upstreamReasoning = level },
-	}
-	if protected != nil && len(protected.allowed) > 0 {
-		responseOptions.RestoreText = protected.restorer(h.store)
 	}
 	if stream {
 		if !strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
@@ -690,13 +666,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		rejectUpstream("response", message, err, raw, false)
 		return
-	}
-	if responseOptions.RestoreText != nil {
-		converted, err = restoreSecretResponse(p, converted, responseOptions.RestoreText)
-		if err != nil || len(converted) > maxResponse {
-			rejectUpstream("response", "Protected response exceeds limits or is invalid", nil, nil, false)
-			return
-		}
 	}
 	usage = u
 	circuitSuccess = true

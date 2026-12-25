@@ -91,8 +91,12 @@ func TestCircuitBreakerSettings(t *testing.T) {
 	check(request(http.MethodGet, route, "", http.StatusOK), policy, []gateway.CircuitEvent{})
 }
 
-func TestConcurrencySetting(t *testing.T) {
+func TestRequestSettings(t *testing.T) {
 	dir := t.TempDir()
+	// An older configuration without the request size field should inherit 16 MiB.
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"max_concurrent_requests":8}`), 0600); err != nil {
+		t.Fatal(err)
+	}
 	store, err := config.Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -169,5 +173,31 @@ func TestConcurrencySetting(t *testing.T) {
 	}
 	if reopened.Snapshot().MaxConcurrentRequests != 1000000 {
 		t.Fatal("concurrency setting did not persist")
+	}
+
+	const route = "/api/admin/request-limit"
+	readLimit := func(w *httptest.ResponseRecorder, want int64) {
+		t.Helper()
+		var data struct {
+			Limit *int64 `json:"max_request_body_mib"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &data); err != nil || data.Limit == nil || *data.Limit != want {
+			t.Fatalf("want limit %d, got %s (%v)", want, w.Body, err)
+		}
+	}
+	readLimit(call(http.MethodGet, "/api/admin/config", "", http.StatusOK), 16)
+	readLimit(call(http.MethodPut, route, `{"max_request_body_mib":24}`, http.StatusOK), 24)
+	for _, body := range []string{`{}`, `null`, `{"max_request_body_mib":null}`, `{"max_request_body_mib":-1}`,
+		`{"max_request_body_mib":1.5}`, `{"max_request_body_mib":"0"}`, `{"max_request_body_mib":8796093022208}`} {
+		call(http.MethodPut, route, body, http.StatusBadRequest)
+	}
+	readLimit(call(http.MethodGet, "/api/admin/config", "", http.StatusOK), 24)
+	readLimit(call(http.MethodPut, route, `{"max_request_body_mib":0}`, http.StatusOK), 0)
+	reopened, err = config.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := reopened.Snapshot(); d.MaxRequestBodyMiB != 0 || d.MaxConcurrentRequests != 1000000 {
+		t.Fatal("unlimited request size did not persist or modified the concurrency setting")
 	}
 }

@@ -37,22 +37,32 @@ func (s *Server) model(w http.ResponseWriter, r *http.Request, p string) {
 		s.storeResult(w, s.deleteModels([]string{id}))
 		return
 	}
+	if r.Method == http.MethodPatch {
+		s.setEnabled(w, r, "models", id)
+		return
+	}
 	if r.Method != "PUT" {
 		s.fail(w, 405, "method not allowed")
 		return
 	}
-	var v config.Model
-	if !decode(w, r, &v) {
+	var input struct {
+		config.Model
+		Enabled *bool `json:"enabled"`
+	}
+	if !decode(w, r, &input) {
 		return
 	}
+	v := input.Model
 	v.ID = id
 	e := s.store.Update(func(d *config.Data) error {
 		for i, m := range d.Models {
 			if m.ID == id {
+				v.Enabled = enabledOr(input.Enabled, m.Enabled)
 				d.Models[i] = v
 				return nil
 			}
 		}
+		v.Enabled = enabledOr(input.Enabled, true)
 		d.Models = append(d.Models, v)
 		return nil
 	})
@@ -98,7 +108,7 @@ type keyInput struct {
 	Name       string         `json:"name"`
 	Models     []string       `json:"models"`
 	AllModels  bool           `json:"all_models"`
-	Enabled    bool           `json:"enabled"`
+	Enabled    *bool          `json:"enabled"`
 	ExpiresAt  *time.Time     `json:"expires_at"`
 	TokenLimit int64          `json:"token_limit"`
 	IPAccess   *ipAccessInput `json:"ip_access"`
@@ -134,7 +144,7 @@ func (s *Server) key(w http.ResponseWriter, r *http.Request, p string) {
 		if v.IPAccess == nil {
 			policy = config.IPAccess{Mode: "off", Blacklist: []config.IPAccessEntry{}, Whitelist: []config.IPAccessEntry{}}
 		}
-		k := config.Key{ID: id, Name: v.Name, Models: v.Models, AllModels: v.AllModels, Enabled: v.Enabled, Digest: config.Digest(token), ExpiresAt: v.ExpiresAt, TokenLimit: v.TokenLimit, IPAccess: policy}
+		k := config.Key{ID: id, Name: v.Name, Models: v.Models, AllModels: v.AllModels, Enabled: enabledOr(v.Enabled, true), Digest: config.Digest(token), ExpiresAt: v.ExpiresAt, TokenLimit: v.TokenLimit, IPAccess: policy}
 		e = s.store.Update(func(d *config.Data) error { d.Keys = append(d.Keys, k); return nil })
 		if e != nil {
 			s.fail(w, 400, e.Error())
@@ -175,6 +185,10 @@ func (s *Server) key(w http.ResponseWriter, r *http.Request, p string) {
 		s.json(w, 200, map[string]string{"key": token, "id": id})
 		return
 	}
+	if r.Method == http.MethodPatch {
+		s.setEnabled(w, r, "keys", id)
+		return
+	}
 	if r.Method == "DELETE" {
 		e := s.store.Update(func(d *config.Data) error {
 			for i := range d.Keys {
@@ -187,12 +201,6 @@ func (s *Server) key(w http.ResponseWriter, r *http.Request, p string) {
 			}
 			return errors.New("not found")
 		})
-		if e == nil {
-			if vault := s.secretVault.Load(); vault != nil {
-				// The key is already revoked. Periodic pruning also covers failed or late writes.
-				_ = vault.Delete(id, "")
-			}
-		}
 		s.storeResult(w, e)
 		return
 	}
@@ -215,7 +223,7 @@ func (s *Server) key(w http.ResponseWriter, r *http.Request, p string) {
 				d.Keys[i].Name = v.Name
 				d.Keys[i].Models = v.Models
 				d.Keys[i].AllModels = v.AllModels
-				d.Keys[i].Enabled = v.Enabled
+				d.Keys[i].Enabled = enabledOr(v.Enabled, d.Keys[i].Enabled)
 				d.Keys[i].ExpiresAt = v.ExpiresAt
 				d.Keys[i].TokenLimit = v.TokenLimit
 				if v.IPAccess != nil {

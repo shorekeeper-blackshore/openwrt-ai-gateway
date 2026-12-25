@@ -23,7 +23,6 @@ import (
 
 	"aigateway/internal/config"
 	"aigateway/internal/gateway"
-	"aigateway/internal/secret"
 )
 
 //go:embed web/*
@@ -125,8 +124,6 @@ type Server struct {
 	location                *time.Location
 	metrics                 Metrics
 	circuitHistory          CircuitHistoryProvider
-	secretVault             atomic.Pointer[secret.Vault]
-	secretVaultSettingsMu   sync.Mutex
 	exportingLogs           atomic.Bool
 	exportingUpstreamErrors atomic.Bool
 	mu                      sync.Mutex
@@ -213,10 +210,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.model(w, r, p)
 	case p == "/keys" || strings.HasPrefix(p, "/keys/"):
 		s.key(w, r, p)
-	case r.URL.Path == "/api/admin/secret-vault":
-		s.secretVaultSettings(w, r)
-	case r.URL.Path == "/api/admin/secret-vault/entries":
-		s.secretVaultEntries(w, r)
 	case p == "/usage" && r.Method == "GET":
 		s.usage(w, r)
 	case p == "/usage" && r.Method == "DELETE":
@@ -243,6 +236,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.retention(w, r)
 	case p == "/concurrency" && r.Method == "PUT":
 		s.setConcurrency(w, r)
+	case p == "/request-limit" && r.Method == http.MethodPut:
+		s.setRequestLimit(w, r)
 	default:
 		s.fail(w, 404, "not found")
 	}
@@ -455,6 +450,7 @@ func (s *Server) getConfig(w http.ResponseWriter) {
 	type channelOut struct {
 		config.Channel
 		APIKeySet bool `json:"api_key_set"`
+		Enabled   bool `json:"enabled"`
 	}
 	cs := make([]channelOut, 0, len(d.Channels))
 	for _, c := range d.Channels {
@@ -467,7 +463,7 @@ func (s *Server) getConfig(w http.ResponseWriter) {
 				c.ProxyURL = u.String()
 			}
 		}
-		cs = append(cs, channelOut{c, set})
+		cs = append(cs, channelOut{Channel: c, APIKeySet: set, Enabled: !c.Disabled})
 	}
 	type keyOut struct {
 		config.Key
@@ -492,7 +488,8 @@ func (s *Server) getConfig(w http.ResponseWriter) {
 		}
 	}
 	s.json(w, 200, map[string]any{"channels": cs, "models": d.Models, "keys": keys, "retention": d.Retention,
-		"max_concurrent_requests": strconv.Itoa(d.MaxConcurrentRequests)})
+		"max_concurrent_requests": strconv.Itoa(d.MaxConcurrentRequests),
+		"max_request_body_mib":    d.MaxRequestBodyMiB})
 }
 
 func (s *Server) setConcurrency(w http.ResponseWriter, r *http.Request) {
@@ -516,6 +513,33 @@ func (s *Server) setConcurrency(w http.ResponseWriter, r *http.Request) {
 	}
 	s.json(w, 200, map[string]string{"max_concurrent_requests": strconv.Itoa(limit)})
 }
+
+func (s *Server) setRequestLimit(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		MaxRequestBodyMiB *int64 `json:"max_request_body_mib"`
+	}
+	if !decode(w, r, &input) {
+		return
+	}
+	if input.MaxRequestBodyMiB == nil {
+		s.fail(w, http.StatusBadRequest, "请输入请求体大小上限，0 表示不设上限")
+		return
+	}
+	limit := *input.MaxRequestBodyMiB
+	if err := config.ValidateRequestBodyMiB(limit); err != nil {
+		s.fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.store.Update(func(d *config.Data) error {
+		d.MaxRequestBodyMiB = limit
+		return nil
+	}); err != nil {
+		s.fail(w, http.StatusInternalServerError, "无法保存请求体大小上限")
+		return
+	}
+	s.json(w, http.StatusOK, map[string]int64{"max_request_body_mib": limit})
+}
+
 func newID() (string, error) {
 	b := make([]byte, 12)
 	if _, e := rand.Read(b); e != nil {
@@ -531,6 +555,10 @@ func (s *Server) channel(w http.ResponseWriter, r *http.Request, p string) {
 		} else {
 			s.fail(w, 404, "not found")
 		}
+		return
+	}
+	if r.Method == http.MethodPatch {
+		s.setEnabled(w, r, "channels", id)
 		return
 	}
 	if r.Method == "DELETE" {
@@ -555,10 +583,14 @@ func (s *Server) channel(w http.ResponseWriter, r *http.Request, p string) {
 		s.fail(w, 405, "method not allowed")
 		return
 	}
-	var v config.Channel
-	if !decode(w, r, &v) {
+	var input struct {
+		config.Channel
+		Enabled *bool `json:"enabled"`
+	}
+	if !decode(w, r, &input) {
 		return
 	}
+	v := input.Channel
 	v.ID = id
 	e := s.store.Update(func(d *config.Data) error {
 		for i, c := range d.Channels {
@@ -566,10 +598,12 @@ func (s *Server) channel(w http.ResponseWriter, r *http.Request, p string) {
 				if v.APIKey == "" {
 					v.APIKey = c.APIKey
 				}
+				v.Disabled = !enabledOr(input.Enabled, !c.Disabled)
 				d.Channels[i] = v
 				return nil
 			}
 		}
+		v.Disabled = !enabledOr(input.Enabled, true)
 		d.Channels = append(d.Channels, v)
 		return nil
 	})

@@ -75,8 +75,6 @@ type ResponseOptions struct {
 	ObserveReasoning func(string)
 	// ReturnStreamErrors lets the gateway render its own error envelope for native streams.
 	ReturnStreamErrors bool
-	// RestoreText hydrates request-authorized placeholders in visible response text.
-	RestoreText func(string) string
 	// ObserveStreamFailure receives only the frame responsible for an upstream error.
 	ObserveStreamFailure func(frame []byte, incomplete bool)
 }

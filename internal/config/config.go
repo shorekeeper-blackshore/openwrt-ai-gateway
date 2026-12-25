@@ -26,6 +26,7 @@ type Channel struct {
 	BaseURL  string `json:"base_url"`
 	APIKey   string `json:"api_key,omitempty"`
 	ProxyURL string `json:"proxy_url,omitempty"`
+	Disabled bool   `json:"disabled,omitempty"`
 }
 
 type Model struct {
@@ -49,7 +50,20 @@ type Key struct {
 	IPAccess   IPAccess   `json:"ip_access"`
 }
 
+const DefaultRequestBodyMiB = 16
+
+func ValidateRequestBodyMiB(limit int64) error {
+	if limit < 0 {
+		return errors.New("请输入非负整数，0 表示不设上限")
+	}
+	if limit > (1<<63-1)>>20 {
+		return errors.New("请求体大小上限超出可表示范围")
+	}
+	return nil
+}
+
 type Data struct {
+	MaxRequestBodyMiB     int64                           `json:"max_request_body_mib"`
 	MaxConcurrentRequests int                             `json:"max_concurrent_requests"`
 	CircuitBreaker        CircuitBreakerPolicy            `json:"circuit_breaker"`
 	Channels              []Channel                       `json:"channels"`
@@ -76,6 +90,7 @@ func Open(dir string) (*Store, error) {
 		Channels: []Channel{}, Models: []Model{}, Keys: []Key{},
 		CircuitBreaker:        DefaultCircuitBreakerPolicy(),
 		MaxConcurrentRequests: 8,
+		MaxRequestBodyMiB:     DefaultRequestBodyMiB,
 		Retention:             Retention{MaxAgeDays: 7, MaxBytes: 1 << 20, UpstreamErrorLogMaxBytes: DefaultUpstreamErrorLogMaxBytes},
 		IPAccess:              IPAccess{Mode: "off", Blacklist: []IPAccessEntry{}, Whitelist: []IPAccessEntry{}},
 	}}
@@ -216,6 +231,9 @@ func (d *Data) prepare() error {
 }
 
 func (d Data) validate() error {
+	if err := ValidateRequestBodyMiB(d.MaxRequestBodyMiB); err != nil {
+		return err
+	}
 	if d.MaxConcurrentRequests < 0 {
 		return errors.New("全局并发数不能为负数")
 	}

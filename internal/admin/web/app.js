@@ -13,7 +13,6 @@ const pages = {
   reasoning: ['思考等级映射', '配置跨协议思考等级映射和思考预算转换'],
   'circuit-breaker': ['渠道熔断', '配置上游渠道熔断与模型兜底，查看熔断历史'],
   keys: ['下游密钥', '管理客户端访问权限与模型白名单'],
-  'secret-vault': ['会话密钥保险库', '管理会话密钥保护、保留期限与占位符记录'],
   usage: ['用量统计', '按下游密钥和模型查看请求、Token 和缓存用量'],
   logs: ['请求日志', '查询请求记录'],
   'upstream-errors': ['异常日志', '查询上游和下游失败详情'],
@@ -149,7 +148,63 @@ function table(headers, rows) {
   t.append(head,body); wrapper.append(t); return wrapper;
 }
 function actions(...buttons) { const box = el('div',null,'actions'); box.append(...buttons); return box; }
-function enabled(value) { return el('span',value ? '启用' : '停用',`pill${value ? ' ok' : ''}`); }
+const statusCollections = { keys:'下游密钥', models:'模型路由', channels:'上游渠道' };
+const pendingStatusWrites = new Set();
+function statusSwitch(collection, row, label) {
+  const item = `${statusCollections[collection]}「${label}」`;
+  const endpoint = path(collection,row.id);
+  const wrapper = el('span',null,'status-control');
+  const control = el('button',null,'status-switch');
+  control.type = 'button';
+  control.setAttribute('role','switch');
+  control.setAttribute('aria-label',`${item}的启用状态`);
+  const track = el('span',null,'status-switch-track');
+  const text = el('span',null,'status-switch-text');
+  track.setAttribute('aria-hidden','true');
+  text.setAttribute('aria-hidden','true');
+  control.append(track,text);
+  const live = el('span',null,'sr-only');
+  live.setAttribute('role','status');
+  const failure = el('span','保存失败','status-switch-error');
+  failure.hidden = true;
+  failure.setAttribute('aria-hidden','true');
+  wrapper.append(control,failure,live);
+
+  const isEnabled = () => row.enabled ?? (collection === 'channels');
+  function render(pending = false) {
+    control.setAttribute('aria-checked',String(isEnabled()));
+    if (pending) control.setAttribute('aria-disabled','true');
+    else control.removeAttribute('aria-disabled');
+    text.textContent = pending ? '保存中' : '';
+    text.hidden = !pending;
+  }
+  control.addEventListener('click',async () => {
+    if (control.getAttribute('aria-disabled') === 'true') return;
+    const generation = state.generation;
+    const next = !isEnabled();
+    render(true);
+    failure.hidden = true;
+    live.textContent = `正在保存${item}的状态`;
+    const write = api(endpoint,'PATCH',{enabled:next});
+    pendingStatusWrites.add(write);
+    try {
+      await write;
+      row.enabled = next;
+      live.textContent = `${item}已${next ? '启用' : '停用'}`;
+    } catch (error) {
+      const message = `${item}状态保存失败：${error.message}`;
+      failure.title = message;
+      failure.hidden = false;
+      live.textContent = message;
+      if (!wrapper.isConnected && generation === state.generation) notice(message,true);
+    } finally {
+      pendingStatusWrites.delete(write);
+      render();
+    }
+  });
+  render();
+  return wrapper;
+}
 function select(options,value) {
   const s = el('select');
   options.forEach(([id,label]) => { const option = el('option',label); option.value = id; s.append(option); });
@@ -186,11 +241,11 @@ function splitEntries(text) { return [...new Set(text.split(/[\n,，]/).map(v =>
 function listValue(name) { return splitEntries(value(name)); }
 async function remove(collection,id,label) {
   const prompt = collection === 'keys'
-    ? `确定停用「${label}」？该密钥将无法继续使用，但已有请求日志和用量记录会保留。`
+    ? `确定删除「${label}」？该密钥将失效，已有请求日志和用量记录会保留。`
     : `确定删除「${label}」？`;
   if (!confirm(prompt)) return;
   await api(path(collection,id),'DELETE'); await navigate(state.page);
-  notice(collection==='keys'?'密钥已停用，历史日志和用量已保留':'操作成功');
+  notice(collection==='keys'?'密钥已删除，历史日志和用量已保留':'操作成功');
 }
 function channelEditor(row) {
   const r = row || {};
@@ -491,7 +546,7 @@ function keyEditor(row) {
   });
   editor(row ? '编辑下游密钥' : '新增下游密钥',[
     field('name','名称',r.name,{required:true}),
-    field('enabled','启用',r.enabled ?? true,{type:'checkbox'}),
+    ...(!row ? [field('enabled','启用',true,{type:'checkbox'})] : []),
     field('expires_at','到期时间',localDateTime(r.expires_at),{type:'datetime-local',help:'按浏览器本地时间设置，留空表示长期有效。'}),
     tokenLimit,
     choices,
@@ -505,7 +560,8 @@ function keyEditor(row) {
     const expires = value('expires_at');
     const limit = parseKeyTokenLimit(value('token_limit'));
     const result = await api(row ? path('keys',r.id) : '/keys',row ? 'PUT' : 'POST',{
-      name:value('name'),models,all_models:$('editor-form').elements.namedItem('all-models').checked,enabled:value('enabled'),
+      name:value('name'),models,all_models:$('editor-form').elements.namedItem('all-models').checked,
+      ...(!row ? {enabled:value('enabled')} : {}),
       expires_at:expires ? new Date(expires).toISOString() : null,
       token_limit:limit,ip_access:policy
     });
@@ -523,31 +579,28 @@ function showSecret(secret) {
   $('editor-form').querySelector('button[type=submit]').hidden = true;
 }
 function modelWhitelistSummary(key) {
-  if (key.all_models) return '所有模型';
-  const whitelist = (key.models || []).join(', ') || '—';
-  const characters = Array.from(whitelist);
-  const limit = 40;
-  const suffix = '......';
-  return characters.length > limit
-    ? characters.slice(0, limit - suffix.length).join('') + suffix
-    : whitelist;
+  const whitelist = key.all_models ? '所有模型' : (key.models || []).join(', ') || '—';
+  const summary = el('span',whitelist,'model-whitelist-summary');
+  summary.title = whitelist;
+  return summary;
 }
 function listPage(page) {
   const c = state.config;
   if (page === 'channels') {
     const box = panel('渠道列表',button('新增渠道',()=>channelEditor(),'primary'));
-    box.append(table(['ID','名称','协议','上游地址','密钥','操作'],c.channels.map(r => {
+    box.append(table(['ID','名称','协议','上游地址','密钥','状态','操作'],c.channels.map(r => {
       const address = el('span',r.base_url,'channel-address');
       address.title = r.base_url;
       const tools = actions(button('发现模型',()=>discoverModels(r)),button('编辑',()=>channelEditor(r)),button('删除',()=>remove('channels',r.id,r.name),'danger'));
       tools.classList.add('channel-actions');
-      return [r.id,r.name,protocols[r.protocol] || r.protocol,address,r.api_key_set ? '已设置' : '未设置',tools];
+      return [r.id,r.name,protocols[r.protocol] || r.protocol,address,r.api_key_set ? '已设置' : '未设置',
+        statusSwitch('channels',r,r.name || r.id),tools];
     })));
     return box;
   }
   if (page === 'routes') return routesPage(c);
   const box = panel('密钥列表',button('新增密钥',()=>keyEditor(),'primary'));
-  box.append(table(['ID','名称','模型白名单','到期时间','已消耗 / 限额','状态','操作'],c.keys.map(r => {
+  box.append(table(['名称','模型白名单','到期时间','已消耗 / 限额','状态','操作'],c.keys.map(r => {
     const quota = el('span');
     const limit = r.token_limit ? tokenNum(r.token_limit) : null;
     const showQuota = consumed => {
@@ -574,10 +627,12 @@ function listPage(page) {
       await navigate('keys');
       if (result.key) showSecret(result.key);
     });
-    const expired = r.expires_at && Date.parse(r.expires_at) <= Date.now();
-    return [r.id,r.name,modelWhitelistSummary(r),r.expires_at ? new Date(r.expires_at).toLocaleString('zh-CN') : '不限',
-      quota,expired && r.enabled ? el('span','已到期','pill') : enabled(r.enabled),
-      actions(button('编辑',()=>keyEditor(r)),reset,rotate,button('停用',()=>remove('keys',r.id,r.name),'danger'))];
+    const expires = el('span',r.expires_at ? new Date(r.expires_at).toLocaleString('zh-CN') : '不限');
+    if (r.expires_at && Date.parse(r.expires_at) <= Date.now()) {
+      expires.append(' ',el('span','已到期','key-expired'));
+    }
+    return [r.name,modelWhitelistSummary(r),expires,quota,statusSwitch('keys',r,r.name),
+      actions(button('编辑',()=>keyEditor(r)),reset,rotate,button('删除',()=>remove('keys',r.id,r.name),'danger'))];
   })));
   return box;
 }
@@ -667,7 +722,8 @@ function routesPage({channels,models}) {
     view.page = Math.max(1,Math.min(view.page,pages));
     const start = (view.page - 1) * view.size;
     pageChecks = [];
-    const rows = matches.slice(start,start + view.size).map(({route:r,name})=>{
+    const rows = matches.slice(start,start + view.size).map(entry=>{
+      const {route:r,name} = entry;
       const input = el('input');
       input.type = 'checkbox';
       input.setAttribute('aria-label',`选择模型路由 ${r.id}`);
@@ -679,7 +735,8 @@ function routesPage({channels,models}) {
       const edit = button('编辑',()=>routeEditor(r));
       const del = button('删除',()=>remove('models',r.id,r.id),'danger');
       edit.disabled = del.disabled = deleting;
-      return [input,r.id,name,r.upstream_model,(r.capabilities || []).join(', '),enabled(r.enabled),actions(edit,del)];
+      entry.status ??= statusSwitch('models',r,r.id);
+      return [input,r.id,name,r.upstream_model,(r.capabilities || []).join(', '),entry.status,actions(edit,del)];
     });
     tableWrap.replaceChildren(table([selectAll,'公开模型','上游渠道','上游模型','能力','状态','操作'],rows));
     syncSelection();
@@ -1379,6 +1436,42 @@ function concurrencySettings() {
   return box;
 }
 
+function requestBodySettings() {
+  const box = panel('请求体大小');
+  const form = el('form');
+  const fieldName = 'max_request_body_mib';
+  const control = field(fieldName, '请求体大小上限（MiB）', state.config[fieldName], {
+    required: true, help: '默认 16 MiB。填 0 表示不设上限；大请求会占用更多路由器内存。保存后对新请求立即生效。'
+  });
+  const input = control.querySelector('input');
+  input.inputMode = 'numeric';
+  input.pattern = '[0-9]+';
+  const save = el('button', '保存请求体上限', 'primary');
+  save.type = 'submit';
+  form.append(control, save);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const limit = Number(input.value);
+    if (!Number.isSafeInteger(limit) || limit < 0) {
+      notice('请输入非负整数，0 表示不设上限。', true);
+      return;
+    }
+    save.disabled = true;
+    try {
+      const result = await api('/request-limit', 'PUT', {[fieldName]: limit});
+      state.config[fieldName] = result[fieldName];
+      input.value = result[fieldName];
+      notice(limit === 0 ? '已保存：不设请求体上限' : '请求体上限已保存');
+    } catch (error) {
+      notice(error.message, true);
+    } finally {
+      save.disabled = false;
+    }
+  });
+  box.append(form);
+  return box;
+}
+
 function settingsPage(){
   const box=panel('自动清理'); const f=el('form'); const r=state.config.retention || {};
   const managedHint = '此项由 LuCI 或服务启动参数管理。';
@@ -1440,7 +1533,7 @@ function settingsPage(){
   );
   tools.append(logActions);
   const wrap = el('div');
-  wrap.append(concurrencySettings(), box, usage, logs, tools);
+  wrap.append(concurrencySettings(), requestBodySettings(), box, usage, logs, tools);
   return wrap;
 }
 function circuitHistoryTable(events) {
@@ -1554,180 +1647,6 @@ function circuitBreakerPage({policy, history}) {
   return view;
 }
 
-function secretVaultPage(settings, keys) {
-  const view = el('div');
-  const current = () => view.isConnected;
-  const globalPanel = panel('全局设置');
-  const globalForm = el('form');
-  const toggle = field('vault-enabled','启用会话密钥保险库',settings.enabled,{type:'checkbox'});
-  const days = field('vault-days','保留天数',settings.days,{type:'number',min:1,required:true});
-  days.querySelector('input').max = '3650';
-  const globalSave = el('button','保存全局设置','primary');
-  globalSave.type = 'submit';
-  const promptBox = field('vault-prompt','脱敏后注入的提示词',settings.prompt,{textarea:true,required:true,help:'只在请求包含有效凭证引用时注入。提示词只指导模型，不能授予工具权限；不要在此填写真实凭证。'});
-  const promptInput = promptBox.querySelector('textarea');
-  promptInput.rows = 9;
-  const restorePrompt = button('恢复默认提示词',async () => {
-    if (restorePrompt.disabled || !confirm('确定恢复并保存默认提示词？当前自定义内容和未保存的提示词修改将被替换，其他设置不受影响。')) return;
-    saving = true;
-    updateControls();
-    try {
-      settings = await api('/secret-vault','PUT',{restore_prompt:true});
-      if (current()) { promptInput.value = settings.prompt; notice('已恢复默认提示词'); }
-    } catch (e) { if (current()) notice(e.message,true); }
-    finally { saving = false; updateControls(); }
-  });
-  globalForm.append(toggle,days,el('p','全局关闭时，即使某个 Key 设为开启，保险库也不会为其生效。','muted'),promptBox,actions(globalSave,restorePrompt));
-  globalPanel.append(globalForm);
-
-  const entriesPanel = panel('按下游 Key 查看记录');
-  const keyLabels = new Map(keys.map(key => [key.id,`${key.name || key.id} (${key.id})`]));
-  const selector = field('vault-key','下游 Key','',{options:[['','全部下游 Key'], ...keyLabels]});
-  const key = selector.querySelector('select');
-  const modeField = field('vault-mode','保险库模式','inherit',{options:[['inherit','继承全局设置'],['on','开启'],['off','关闭']]});
-  const mode = modeField.querySelector('select');
-  const effective = el('p',null,'muted');
-  const entries = el('div');
-  let request;
-  let loading = false;
-  let deleting = false;
-  let saving = false;
-  let count = 0;
-  const configuredMode = id => Object.hasOwn(settings.modes, id) ? settings.modes[id] : 'inherit';
-  const selectedLabel = () => key.selectedOptions[0].textContent;
-  const modeSave = button('保存 Key 模式',async () => {
-    const id = key.value;
-    if (!id || modeSave.disabled) return;
-    saving = true;
-    updateControls();
-    try {
-      settings = await api('/secret-vault','PUT',{key_id:id,mode:mode.value});
-      if (current()) { updateEffective(); notice('Key 模式已保存'); }
-    } catch (e) { if (current()) notice(e.message,true); }
-    finally { saving = false; updateControls(); }
-  });
-  const clear = button('清空此 Key 的记录',async () => {
-    if (!key.value || clear.disabled || !confirm(`确定清空「${selectedLabel()}」的所有占位符记录？此操作不可撤销。`)) return;
-    await removeEntry(key.value,{clear:true});
-  },'danger');
-  const keyActions = actions(modeSave,clear);
-  entriesPanel.append(selector,modeField,effective,keyActions,
-    el('p','只显示脱敏原值和完整占位符，每个 Key 最多列出 256 条。删除后，相应占位符无法再用于还原。','muted'), entries);
-  const toolPanel = panel('Agent 工具授权');
-  const toolRows = el('div');
-  const addGrant = button('添加工具授权',() => editGrant());
-  toolPanel.append(
-    el('p','在 Agent 的 MCP 客户端配置 Streamable HTTP 地址：网关 API 基址加 /v1/vault/mcp。使用同一个下游 Key 的 Bearer 认证，不要把它写进提示词。','muted'),
-    el('p','每条授权绑定一个已有凭证引用和一个固定 HTTPS GET 端点。只添加可信的、明确用于只读检查的目标；工具只返回 HTTP 状态。','muted'),
-    addGrant,toolRows
-  );
-  const grantFields = old => [
-    field('grant-key','下游 Key',old?.key_id || '',{required:true,options:[['','请选择'], ...keyLabels]}),
-    field('grant-name','MCP 工具名称',old?.name,{required:true,placeholder:'check_service',help:'以小写英文字母开头，仅允许小写字母、数字和下划线，最多 48 个字符。'}),
-    field('grant-token','凭证引用',old?.credential_ref,{required:true,help:'从下方记录复制完整占位符，不要填写真实凭证。'}),
-    field('grant-url','固定 HTTPS GET 地址',old?.url,{required:true,type:'url',placeholder:'https://api.example.com/status',help:'真实凭证将作为 Bearer 认证发送给此信任端点。禁止查询参数、片段和跳转。'})
-  ];
-  const renderGrants = () => toolRows.replaceChildren(table(['工具','下游 Key','固定地址','操作'],(settings.tool_grants || []).map((grant,index) => [
-    grant.name,keyLabels.get(grant.key_id) || grant.key_id,el('code',grant.url),actions(
-      button('编辑',() => editGrant(index)),
-      button('撤销',async () => {
-        if (saving || deleting || !confirm(`确定撤销工具「${grant.name}」的此条授权？`)) return;
-        await saveGrants((settings.tool_grants || []).filter(item => item.key_id !== grant.key_id || item.name !== grant.name));
-      },'danger')
-    )
-  ])));
-  async function saveGrants(grants) {
-    saving = true;
-    updateControls();
-    try {
-      settings = await api('/secret-vault','PUT',{tool_grants:grants});
-      if (current()) { renderGrants(); notice('工具授权已保存'); }
-    } finally { saving = false; updateControls(); }
-  }
-  function editGrant(index) {
-    if (saving || deleting) return;
-    editor(index === undefined ? '添加工具授权' : '编辑工具授权',grantFields(settings.tool_grants?.[index]),async () => {
-      const grants = [...(settings.tool_grants || [])];
-      grants[index ?? grants.length] = {key_id:value('grant-key'), name:value('grant-name').trim(), credential_ref:value('grant-token').trim(), url:value('grant-url').trim()};
-      await saveGrants(grants);
-    });
-  }
-  renderGrants();
-  view.append(globalPanel, toolPanel, entriesPanel);
-
-  function updateEffective() {
-    effective.textContent = !key.value ? '' : `当前生效状态：${settings.enabled && configuredMode(key.value) !== 'off' ? '开启' : '关闭'}`;
-  }
-  function updateControls() {
-    key.disabled = deleting || saving;
-    mode.disabled = !key.value || key.disabled;
-    modeSave.disabled = mode.disabled;
-    globalSave.disabled = restorePrompt.disabled = addGrant.disabled = saving || deleting;
-    promptInput.disabled = saving || deleting;
-    clear.disabled = mode.disabled || loading || count === 0;
-  }
-  function renderMode() {
-    modeField.hidden = effective.hidden = keyActions.hidden = !key.value;
-    mode.value = configuredMode(key.value);
-    updateControls();
-    updateEffective();
-  }
-  async function loadEntries() {
-    request?.abort();
-    const id = key.value;
-    count = 0;
-    loading = true;
-    updateControls();
-    entries.replaceChildren(el('p','正在读取记录…','muted'));
-    const controller = request = new AbortController();
-    const query = id ? `?${new URLSearchParams({key_id:id})}` : '';
-    try {
-      const result = await api(`/secret-vault/entries${query}`,'GET',undefined,controller.signal);
-      if (request !== controller || !current()) return;
-      count = result.entries.length;
-      const formatTime = timestamp => timestamp ? new Date(timestamp).toLocaleString('zh-CN') : '—';
-      entries.replaceChildren(table(['下游 Key','脱敏原值','完整占位符','最后使用','过期时间','操作'], result.entries.map(row => {
-        const label = keyLabels.get(row.key_id) || row.key_id;
-        return [label,row.mask,el('code',row.token),formatTime(row.last_used_at),formatTime(row.expires_at),
-          button('删除',async () => {
-            if (deleting || saving || request !== controller || !confirm(`确定删除「${label}」的这条占位符记录？此操作不可撤销。`)) return;
-            await removeEntry(row.key_id,{token:row.token});
-          },'danger')];
-      })));
-    } catch (e) {
-      if (request === controller && current()) entries.replaceChildren(el('p',e.message,'error'));
-    } finally {
-      if (request === controller) { loading = false; updateControls(); }
-    }
-  }
-  async function removeEntry(id,action) {
-    deleting = true;
-    updateControls();
-    try {
-      await api('/secret-vault/entries','DELETE',{key_id:id,...action});
-      if (current()) { notice(action.clear ? '此 Key 的记录已清空' : '记录已删除'); await loadEntries(); }
-    } catch (e) { if (current()) notice(e.message,true); }
-    finally { deleting = false; updateControls(); }
-  }
-  globalForm.addEventListener('submit',async event => {
-    event.preventDefault();
-    if (globalSave.disabled) return;
-    saving = true;
-    updateControls();
-    try {
-      const payload = {enabled:toggle.querySelector('input').checked,days:days.querySelector('input').valueAsNumber};
-      if (promptInput.value !== settings.prompt) payload.prompt = promptInput.value;
-      settings = await api('/secret-vault','PUT',payload);
-      if (current()) { promptInput.value = settings.prompt; renderGrants(); updateEffective(); notice('全局设置已保存'); await loadEntries(); }
-    } catch (e) { if (current()) notice(e.message,true); }
-    finally { saving = false; updateControls(); }
-  });
-  key.addEventListener('change',() => { renderMode(); void loadEntries(); });
-  renderMode();
-  void loadEntries();
-  return view;
-}
-
 let circuitHistoryPending = false;
 async function refreshCircuitHistory() {
   const historyBody = $('circuit-history');
@@ -1802,13 +1721,10 @@ async function navigate(page,{refreshLogFilters=false}={}){
       if (generation === state.generation) $('content').replaceChildren(node);
       return;
     }
+    if (pendingStatusWrites.size) await Promise.allSettled(pendingStatusWrites);
+    if (generation !== state.generation) return;
     const config=await api('/config'); if(generation!==state.generation)return;
     state.config={...config,channels:config.channels || [],models:config.models || [],keys:config.keys || []};
-    if (page === 'secret-vault') {
-      const settings = await api('/secret-vault');
-      if (generation === state.generation) $('content').replaceChildren(secretVaultPage(settings, state.config.keys));
-      return;
-    }
     if (page === 'circuit-breaker') {
       const data = await api('/circuit-breaker');
       if (generation === state.generation) $('content').replaceChildren(circuitBreakerPage(data));
