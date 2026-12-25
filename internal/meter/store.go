@@ -106,6 +106,7 @@ type Policy struct {
 // must not open the same path concurrently (BoltDB enforces this at the file level).
 type Ledger struct {
 	mu                   sync.Mutex
+	perf                 ledgerPerformance
 	db                   *bolt.DB
 	loc                  *time.Location
 	policy               Policy
@@ -383,8 +384,10 @@ func (l *Ledger) AddWithUpstreamError(e Entry, failure *UpstreamFailure) error {
 // error means the estimate does not fit. Holds are process-local because the
 // ledger has one owner and requests do not survive a process restart.
 func (l *Ledger) ReserveQuota(keyID string, limit, estimate int64) (func(Entry, *UpstreamFailure) error, error) {
+	start := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.perf.recordQuotaLockWait(time.Since(start))
 	if l.db == nil {
 		return nil, errors.New("meter: ledger closed")
 	}
@@ -454,7 +457,8 @@ func (l *Ledger) addLocked(e Entry, failure *UpstreamFailure) error {
 	if e.CachedInputTokens != nil && (!e.UsageKnown || *e.CachedInputTokens < 0 || *e.CachedInputTokens > e.InputTokens) {
 		e.CachedInputTokens = nil
 	}
-	return l.db.Update(func(tx *bolt.Tx) error {
+	start := time.Now()
+	err := l.db.Update(func(tx *bolt.Tx) error {
 		if failure != nil {
 			if err := putUpstreamError(tx, e, *failure, uint64(l.policy.UpstreamErrorMaxBytes)); err != nil {
 				return err
@@ -553,6 +557,8 @@ func (l *Ledger) addLocked(e Entry, failure *UpstreamFailure) error {
 		}
 		return l.addHour(tx.Bucket(ledgerHours), e, date, a.KeyName, model, now)
 	})
+	l.perf.recordRequestWriteTransaction(time.Since(start))
+	return err
 }
 
 // LifetimeTokens returns the known-token quota count for a key since its last

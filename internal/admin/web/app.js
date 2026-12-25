@@ -1410,7 +1410,7 @@ function concurrencySettings() {
   const box = panel('请求并发');
   const form = el('form');
   const control = field('max_concurrent_requests', '全局并发数', state.config.max_concurrent_requests, {
-    required: true, help: '0 表示不限。降低并发数不会中断正在处理的请求。'
+    required: true, help: '默认 16，已保存的并发值在升级后保留。0 表示不限。降低并发数不会中断正在处理的请求。'
   });
   const input = control.querySelector('input');
   input.inputMode = 'numeric';
@@ -1432,7 +1432,24 @@ function concurrencySettings() {
       save.disabled = false;
     }
   });
-  box.append(form);
+  const summary = el('p', '', 'muted');
+  summary.setAttribute('aria-live', 'polite');
+  const refresh = el('button', '刷新并发统计');
+  refresh.type = 'button';
+  async function refreshStats() {
+    refresh.disabled = true;
+    try {
+      const stats = await api('/concurrency');
+      summary.textContent = `当前处理 ${stats.in_flight} 路 · 本次运行拒绝 ${stats.rejected_total} 次 · 省略明细 ${stats.suppressed_details_total} 条`;
+    } catch (error) {
+      summary.textContent = error.message;
+    } finally {
+      refresh.disabled = false;
+    }
+  }
+  refresh.addEventListener('click', refreshStats);
+  box.append(form, summary, refresh);
+  void refreshStats();
   return box;
 }
 

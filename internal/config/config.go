@@ -89,7 +89,7 @@ func Open(dir string) (*Store, error) {
 	s := &Store{path: filepath.Join(dir, "config.json"), data: Data{
 		Channels: []Channel{}, Models: []Model{}, Keys: []Key{},
 		CircuitBreaker:        DefaultCircuitBreakerPolicy(),
-		MaxConcurrentRequests: 8,
+		MaxConcurrentRequests: 16,
 		MaxRequestBodyMiB:     DefaultRequestBodyMiB,
 		Retention:             Retention{MaxAgeDays: 7, MaxBytes: 1 << 20, UpstreamErrorLogMaxBytes: DefaultUpstreamErrorLogMaxBytes},
 		IPAccess:              IPAccess{Mode: "off", Blacklist: []IPAccessEntry{}, Whitelist: []IPAccessEntry{}},

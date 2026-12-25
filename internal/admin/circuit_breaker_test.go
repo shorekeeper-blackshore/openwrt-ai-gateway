@@ -153,7 +153,10 @@ func TestRequestSettings(t *testing.T) {
 		return payload.MaxConcurrentRequests
 	}
 	if got := configOf(call(http.MethodGet, "/api/admin/config", "", http.StatusOK)); got != "8" {
-		t.Fatalf("default concurrency is %q, want 8", got)
+		t.Fatalf("saved concurrency is %q, want 8", got)
+	}
+	if got := configOf(call(http.MethodGet, "/api/admin/concurrency", "", http.StatusOK)); got != "8" {
+		t.Fatalf("concurrency snapshot reports limit %q, want 8", got)
 	}
 	for _, value := range []string{`{"max_concurrent_requests":"64"}`, `{"max_concurrent_requests":0}`, `{"max_concurrent_requests":1000000}`} {
 		w := call(http.MethodPut, "/api/admin/concurrency", value, http.StatusOK)

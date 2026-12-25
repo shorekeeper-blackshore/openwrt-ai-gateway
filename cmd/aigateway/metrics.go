@@ -22,6 +22,8 @@ type metrics struct {
 
 func newMetrics(ledger *meter.Ledger, config *config.Store) *metrics { return &metrics{ledger, config} }
 
+func (m *metrics) Performance() meter.PerformanceStats { return m.ledger.Performance() }
+
 func (m *metrics) KeyQuotaTotals(keyIDs []string) map[string]int64 {
 	return m.ledger.KeyQuotaTotals(keyIDs)
 }

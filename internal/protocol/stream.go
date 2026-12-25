@@ -9,14 +9,29 @@ import (
 
 const maxEventBytes = 16 << 20
 
+// Keep the common frame buffer reusable without pinning a large allocation after
+// an unusually large event. Frames larger than this are intentionally dropped
+// from the reuse pool by ConvertStreamWithOptions.
+const maxReusableFrameBytes = 64 << 10
+
 type sseFrame struct {
 	raw, data []byte
 	event     string
 }
 
 func readFrame(reader *bufio.Reader) (sseFrame, error) {
-	var frame sseFrame
+	return readFrameWithBuffer(reader, nil)
+}
+
+// readFrameWithBuffer parses one event into reuse. A single data line aliases
+// raw; multi-line data gets its own compact buffer because SSE joins lines with
+// a newline. The alias is safe while the returned frame is being processed and
+// avoids copying the overwhelmingly common one-line event twice.
+func readFrameWithBuffer(reader *bufio.Reader, reuse []byte) (sseFrame, error) {
+	frame := sseFrame{raw: reuse[:0]}
 	lineStart := 0
+	var firstData []byte
+	hasData, multiData := false, false
 	for {
 		chunk, err := reader.ReadSlice('\n')
 		if len(frame.raw)+len(chunk) > maxEventBytes {
@@ -39,18 +54,34 @@ func readFrame(reader *bufio.Reader) (sseFrame, error) {
 		}
 		name, value, _ := bytes.Cut(line, []byte(":"))
 		value = bytes.TrimPrefix(value, []byte(" "))
-		switch string(name) {
-		case "event":
+		if bytes.Equal(name, []byte("event")) {
 			frame.event = string(value)
-		case "data":
-			frame.data = append(frame.data, value...)
-			frame.data = append(frame.data, '\n')
+		} else if bytes.Equal(name, []byte("data")) {
+			if !hasData {
+				firstData = value
+				hasData = true
+			} else {
+				if !multiData {
+					// Reserve enough for the first two lines. Later lines grow
+					// normally, while keeping single-line frames allocation-free.
+					frame.data = make([]byte, 0, len(firstData)+1+len(value))
+					frame.data = append(frame.data, firstData...)
+					multiData = true
+				}
+				frame.data = append(frame.data, '\n')
+				frame.data = append(frame.data, value...)
+			}
 		}
 		if err == io.EOF {
 			break
 		}
 	}
-	frame.data = bytes.TrimSuffix(frame.data, []byte("\n"))
+	if !hasData {
+		return frame, nil
+	}
+	if !multiData {
+		frame.data = firstData
+	}
 	return frame, nil
 }
 
@@ -68,6 +99,7 @@ func ConvertStreamWithOptions(from, to Protocol, src io.Reader, dst io.Writer, m
 	reader := bufio.NewReader(src)
 	state := newStreamWriter(to, dst, model)
 	native := from == to
+	var frameBuffer []byte
 	var streamErr error
 	failFrame := func(frame sseFrame, incomplete bool, err error) (Usage, error) {
 		if opts.ObserveStreamFailure != nil {
@@ -75,8 +107,17 @@ func ConvertStreamWithOptions(from, to Protocol, src io.Reader, dst io.Writer, m
 		}
 		return state.usage, err
 	}
+	reuseFrame := func(frame sseFrame) {
+		if cap(frame.raw) <= maxReusableFrameBytes {
+			frameBuffer = frame.raw[:0]
+		} else {
+			// Do not retain a near-limit allocation just because one event was
+			// unusually large. The next frame starts with a fresh small buffer.
+			frameBuffer = nil
+		}
+	}
 	for {
-		frame, err := readFrame(reader)
+		frame, err := readFrameWithBuffer(reader, frameBuffer)
 		if err == io.EOF {
 			break
 		}
@@ -107,6 +148,7 @@ func ConvertStreamWithOptions(from, to Protocol, src io.Reader, dst io.Writer, m
 			if err := writeAndFlush(dst, frame.raw); err != nil {
 				return state.usage, err
 			}
+			reuseFrame(frame)
 			continue
 		}
 		if done {
@@ -114,6 +156,7 @@ func ConvertStreamWithOptions(from, to Protocol, src io.Reader, dst io.Writer, m
 			break
 		}
 		if data == nil {
+			reuseFrame(frame)
 			continue
 		}
 		if err := state.consume(from, frame.event, data); err != nil {
@@ -122,6 +165,7 @@ func ConvertStreamWithOptions(from, to Protocol, src io.Reader, dst io.Writer, m
 		if state.terminal {
 			break
 		}
+		reuseFrame(frame)
 	}
 	if native {
 		if opts.ReturnStreamErrors && !state.terminal {

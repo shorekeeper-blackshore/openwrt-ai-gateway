@@ -23,6 +23,7 @@ import (
 
 	"aigateway/internal/config"
 	"aigateway/internal/gateway"
+	"aigateway/internal/meter"
 )
 
 //go:embed web/*
@@ -234,6 +235,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.ipAccess(w, r)
 	case p == "/retention" && r.Method == "PUT":
 		s.retention(w, r)
+	case p == "/concurrency" && r.Method == http.MethodGet:
+		s.getConcurrency(w)
 	case p == "/concurrency" && r.Method == "PUT":
 		s.setConcurrency(w, r)
 	case p == "/request-limit" && r.Method == http.MethodPut:
@@ -490,6 +493,19 @@ func (s *Server) getConfig(w http.ResponseWriter) {
 	s.json(w, 200, map[string]any{"channels": cs, "models": d.Models, "keys": keys, "retention": d.Retention,
 		"max_concurrent_requests": strconv.Itoa(d.MaxConcurrentRequests),
 		"max_request_body_mib":    d.MaxRequestBodyMiB})
+}
+
+func (s *Server) getConcurrency(w http.ResponseWriter) {
+	data := struct {
+		Limit string `json:"max_concurrent_requests"`
+		gateway.ConcurrencyStats
+		Meter *meter.PerformanceStats `json:"meter,omitempty"`
+	}{Limit: strconv.Itoa(s.store.MaxConcurrentRequests()), ConcurrencyStats: s.modelScanner.ConcurrencyStats()}
+	if provider, ok := s.metrics.(interface{ Performance() meter.PerformanceStats }); ok {
+		stats := provider.Performance()
+		data.Meter = &stats
+	}
+	s.json(w, http.StatusOK, data)
 }
 
 func (s *Server) setConcurrency(w http.ResponseWriter, r *http.Request) {

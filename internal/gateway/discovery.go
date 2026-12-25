@@ -47,7 +47,7 @@ type upstreamModelPage struct {
 
 // ScanModels lists the models advertised by a saved channel using the gateway transport.
 func (h *Handler) ScanModels(ctx context.Context, channel config.Channel) ([]DiscoveredModel, error) {
-	if !h.acquireSlot() {
+	if admitted, _ := h.acquireSlot(false); !admitted {
 		return nil, ErrModelScanBusy
 	}
 	defer h.releaseSlot()

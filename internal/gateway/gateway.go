@@ -44,6 +44,7 @@ type Handler struct {
 	recordRejectedRequest func(Record) error
 	slotMu                sync.Mutex
 	inFlight              int
+	concurrencyRejections concurrencyRejections
 	transportMu           sync.Mutex
 	transports            map[string]*http.Transport
 	reserveQuota          func(string, int64, int64) (func(Record) error, error)
@@ -64,15 +65,17 @@ func (h *Handler) SetRejectedRequestRecorder(record func(Record) error) {
 	h.recordRejectedRequest = record
 }
 
-func (h *Handler) acquireSlot() bool {
+// acquireSlot returns whether the request was admitted and whether a rejection
+// should be recorded in the detailed logs.
+func (h *Handler) acquireSlot(trackRejection bool) (admitted, logRejection bool) {
 	h.slotMu.Lock()
 	defer h.slotMu.Unlock()
 	limit := h.store.MaxConcurrentRequests()
 	if limit > 0 && h.inFlight >= limit {
-		return false
+		return false, trackRejection && h.concurrencyRejections.sample(time.Now())
 	}
 	h.inFlight++
-	return true
+	return true, false
 }
 
 func (h *Handler) releaseSlot() {
@@ -332,8 +335,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if !h.acquireSlot() {
-		rejectDownstream(429, "concurrency", "Too many concurrent gateway requests")
+	if admitted, logRejection := h.acquireSlot(true); !admitted {
+		if !logRejection {
+			record = nil
+			fail(http.StatusTooManyRequests, "Too many concurrent gateway requests")
+			return
+		}
+		rejectDownstream(http.StatusTooManyRequests, "concurrency", "Too many concurrent gateway requests")
 		return
 	}
 	defer h.releaseSlot()

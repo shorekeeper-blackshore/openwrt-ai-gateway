@@ -232,6 +232,35 @@ func TestAnthropicStreamUsageAndCRLF(t *testing.T) {
 	}
 }
 
+func TestNativeStreamFailurePreservesRawFrame(t *testing.T) {
+	first := "event: update\r\ndata: {\"choices\":[]}\r\n\r\n"
+	failure := "event: error\r\ndata: {\"error\":{\"message\":\"busy\"}}\r\n\r\n"
+	var out bytes.Buffer
+	var observed []byte
+	var incomplete bool
+	_, err := ConvertStreamWithOptions(Chat, Chat, strings.NewReader(first+failure), &out, "", ResponseOptions{
+		ReturnStreamErrors: true,
+		ObserveStreamFailure: func(frame []byte, gotIncomplete bool) {
+			observed = append(observed[:0], frame...)
+			incomplete = gotIncomplete
+		},
+	})
+	if err == nil || incomplete || string(observed) != failure || out.String() != first {
+		t.Fatalf("err=%v incomplete=%v observed=%q output=%q", err, incomplete, observed, out.String())
+	}
+}
+
+func TestReadFrameJoinsEmptyAndFragmentedDataLines(t *testing.T) {
+	long := strings.Repeat("x", 5000)
+	stream := "event: update\n" + "data: " + long + "\n" + "data:\n" + "data: tail\n\n"
+	reader := bufio.NewReaderSize(strings.NewReader(stream), 16)
+	frame, err := readFrame(reader)
+	want := long + "\n\ntail"
+	if err != nil || string(frame.data) != want || string(frame.raw) != stream {
+		t.Fatalf("err=%v data length=%d want=%d raw preserved=%v", err, len(frame.data), len(want), string(frame.raw) == stream)
+	}
+}
+
 type flushNotifier struct {
 	io.Writer
 	flushed chan struct{}

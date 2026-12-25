@@ -10,6 +10,12 @@ OpenWrt AI Gateway 是面向 OpenWrt 24.10 及兼容 `opkg` 系统的 AI API 网
 
 > **版本与开源说明：** 本项目自 **1.0.0** 版本起以 **GNU GPL v3.0 或更高版本**开源。详见仓库中的 `LICENSE`。
 
+### v1.1.11 更新
+
+- 新装默认允许 `16` 路并发。升级保留已保存的并发值，可在「设置 → 请求并发」调整。该页面也显示实时在途数和自进程启动以来的并发拒绝数。
+- 并发超限仍返回 HTTP `429`，每次拒绝都会计数。每个一秒窗口最多保留 `4` 条并发拒绝明细，计数随服务重启归零。登录后访问 `GET /api/admin/concurrency` 可进一步查看额度等锁和计量写事务的样本数、累计耗时和最大耗时，时间单位为纳秒。
+- SSE 复用小帧缓冲，减少流式转发时的分配。
+
 ### v1.1.10 更新
 
 - **开关化状态显示**：下游密钥、模型路由和上游渠道的状态列改用小开关，不再显示「启用／停用」文字；保存中和保存失败仍有提示。
@@ -81,25 +87,25 @@ OpenWrt AI Gateway 是面向 OpenWrt 24.10 及兼容 `opkg` 系统的 AI API 网
 
 ### 下载与安装（OpenWrt IPK / opkg）
 
-1. 请从 [v1.1.10 发布页](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.10) 下载与设备软件包架构匹配的 `luci-app-aigateway_1.1.10` IPK，或在本地按下方步骤从源码构建。
+1. 请从 [v1.1.11 发布页](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.11) 下载与设备软件包架构匹配的 `luci-app-aigateway_1.1.11` IPK，或在本地按下方步骤从源码构建。
 2. 在 LuCI 的软件包页面上传安装，或通过 SSH 执行：
 
    ```sh
    # 示例（aarch64_cortex-a53）；请替换为实际架构。
    opkg update
-   opkg install /tmp/luci-app-aigateway_1.1.10_aarch64_cortex-a53.ipk
+   opkg install /tmp/luci-app-aigateway_1.1.11_aarch64_cortex-a53.ipk
    ```
 
 3. 安装后进入 **服务 → AI Gateway**，设置管理密码、启用服务并保存应用。
 
 安装包包含 AI Gateway 服务和 LuCI 配置界面，适用于使用 `opkg`、LuCI 与 ucode 的 OpenWrt 发行版（例如 OpenWrt 24.10）。请按设备执行 `opkg print-architecture` 确认架构，不要仅根据 CPU 名称猜选。
 
-### 从 v1.1.x 升级到 1.1.10
+### 从 v1.1.x 升级到 1.1.11
 
 1. 执行 `/etc/init.d/aigateway stop`，再备份 `/etc/config/aigateway` 与整个 `/etc/aigateway/`。后者包含渠道、密钥配置及 `usage.db` 用量数据库。将备份保存到受保护的位置。
 2. 用上述 `opkg install /tmp/…ipk` 命令直接安装匹配架构的新包。安装后检查 LuCI 设置并执行 `/etc/init.d/aigateway restart`。
 3. 用已有下游 Key 请求 `/v1/models`，确认模型列表正常，再检查控制台中的用量和日志。
-4. 从 v1.1.3 直接升级时，熔断功能默认启用（连续 `3` 次失败、熔断 `60` 秒），渠道需要手动配置备选模型后才会在熔断期间兜底，否则请求会收到 `503 circuit_open`。升级后建议先在「渠道熔断」页确认阈值和备选列表。全局并发默认仍为 `8`，此前依赖上游每主机 8 条连接限制的场景请按需调整该值。熔断历史保存在 `/etc/aigateway/circuit-history.json`，配置和熔断历史在升级中保留。
+4. 从 v1.1.3 直接升级时，熔断功能默认启用（连续 `3` 次失败、熔断 `60` 秒），渠道需要手动配置备选模型后才会在熔断期间兜底，否则请求会收到 `503 circuit_open`。升级后建议先在「渠道熔断」页确认阈值和备选列表。新装全局并发默认 `16`，升级保留已保存的并发值，可在「设置 → 请求并发」调整。熔断历史保存在 `/etc/aigateway/circuit-history.json`，配置和熔断历史在升级中保留。
 5. 如果此前使用保险库，升级后请先在客户端移除请求中的敏感内容，再恢复发送。旧加密保险库文件不会被打开或自动删除。若从 v1.1.7 之前的版本升级，可用同一个限额 Key 并发发起两条短请求，检查 v1.1.7 引入的并发与结算行为。
 
 ### 快速配置
@@ -163,14 +169,14 @@ OpenAI Responses 同样使用 Bearer Key。Anthropic 客户端可使用 `x-api-k
 
 ### 架构与已知验证状态
 
-[v1.1.10 发布页](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.10)的四种 IPK 下载入口：
+[v1.1.11 发布页](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.11)的四种 IPK 下载入口：
 
-- [`aarch64_cortex-a53`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.10/luci-app-aigateway_1.1.10_aarch64_cortex-a53.ipk)
-- [`aarch64_cortex-a72`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.10/luci-app-aigateway_1.1.10_aarch64_cortex-a72.ipk)
-- [`aarch64_generic`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.10/luci-app-aigateway_1.1.10_aarch64_generic.ipk)
-- [`x86_64`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.10/luci-app-aigateway_1.1.10_x86_64.ipk)
+- [`aarch64_cortex-a53`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.11/luci-app-aigateway_1.1.11_aarch64_cortex-a53.ipk)
+- [`aarch64_cortex-a72`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.11/luci-app-aigateway_1.1.11_aarch64_cortex-a72.ipk)
+- [`aarch64_generic`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.11/luci-app-aigateway_1.1.11_aarch64_generic.ipk)
+- [`x86_64`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.11/luci-app-aigateway_1.1.11_x86_64.ipk)
 
-若安装失败，请提供设备型号、`opkg print-architecture` 输出和安装日志。v1.1.10 的四种 IPK 均已交叉构建并校验 SHA-256，校验文件见发布页；尚未在路由器上实装验证。
+若安装失败，请提供设备型号、`opkg print-architecture` 输出和安装日志。v1.1.11 的四种 IPK 均已交叉构建并校验 SHA-256，校验文件见发布页；尚未在路由器上实装验证。
 
 ### 故障排查
 
@@ -189,7 +195,7 @@ OpenAI Responses 同样使用 Bearer Key。Anthropic 客户端可使用 `x-api-k
 
 ```sh
 for arch in aarch64_cortex-a53 aarch64_cortex-a72 aarch64_generic x86_64; do
-  python3 openwrt/build-ipk.py --arch "$arch" --version 1.1.10 || exit 1
+  python3 openwrt/build-ipk.py --arch "$arch" --version 1.1.11 || exit 1
 done
 
 go test -race ./...
@@ -209,6 +215,12 @@ go vet ./...
 OpenWrt AI Gateway is an AI API gateway for OpenWrt 24.10 and compatible `opkg` systems. Manage upstream providers, model routes, and downstream API keys through LuCI, and give your LAN clients a unified AI API endpoint.
 
 > **Version and license:** Starting with version **1.0.0**, this project is released under the **GNU GPL, version 3 or later**. See `LICENSE` in the repository.
+
+### What's new in v1.1.11
+
+- New installations default to 16 concurrent requests. Upgrades keep the saved limit. **Settings → Request concurrency** shows the in-flight count and the number of requests rejected since startup.
+- Requests over the limit still receive HTTP `429`. Every rejection is counted, with detailed entries limited to four per one-second window. The authenticated `GET /api/admin/concurrency` endpoint reports quota lock wait and metering transaction count, total duration, and maximum duration in nanoseconds.
+- SSE forwarding reuses small frame buffers to reduce allocations.
 
 ### What's new in v1.1.10
 
@@ -281,25 +293,25 @@ OpenWrt AI Gateway is an AI API gateway for OpenWrt 24.10 and compatible `opkg` 
 
 ### Download and install (OpenWrt IPK / opkg)
 
-1. Download the `luci-app-aigateway_1.1.10` IPK matching your device’s OpenWrt package architecture from the [v1.1.10 release](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.10), or build from source as shown below.
+1. Download the `luci-app-aigateway_1.1.11` IPK matching your device’s OpenWrt package architecture from the [v1.1.11 release](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.11), or build from source as shown below.
 2. Upload and install it from LuCI's software page, or run over SSH:
 
    ```sh
    # Example (aarch64_cortex-a53); substitute your actual architecture.
    opkg update
-   opkg install /tmp/luci-app-aigateway_1.1.10_aarch64_cortex-a53.ipk
+   opkg install /tmp/luci-app-aigateway_1.1.11_aarch64_cortex-a53.ipk
    ```
 
 3. Open **Services → AI Gateway**, set an administration password, enable the service, and save/apply.
 
 The package includes the gateway service and LuCI configuration interface. It is intended for OpenWrt distributions using `opkg`, LuCI, and ucode (for example, OpenWrt 24.10). Run `opkg print-architecture` on your router to identify the correct package; do not choose based on the CPU name alone.
 
-### Upgrade from v1.1.x to 1.1.10
+### Upgrade from v1.1.x to 1.1.11
 
 1. Run `/etc/init.d/aigateway stop` and back up `/etc/config/aigateway` and the entire `/etc/aigateway/` directory. The latter contains channel and key configuration and the `usage.db` database. Keep the backup in a protected location.
 2. Install the new IPK for your architecture with `opkg install` as shown above. Review the LuCI settings and run `/etc/init.d/aigateway restart`.
 3. Request `/v1/models` with an existing downstream key, then check usage and logs in the administration console.
-4. When upgrading straight from v1.1.3, the circuit breaker is enabled by default (trip after `3` consecutive failures, `60` seconds open). Channels only fall back once you add fallback models on the circuit breaker page; otherwise requests receive `503 circuit_open`. Review the threshold and fallback list after upgrading. Global concurrency stays at `8`; if you previously relied on the removed per-host `8` upstream connection limit, adjust this value. Circuit history is stored in `/etc/aigateway/circuit-history.json`, and configuration and history are preserved across the upgrade.
+4. When upgrading straight from v1.1.3, the circuit breaker is enabled by default (trip after `3` consecutive failures, `60` seconds open). Channels only fall back once you add fallback models on the circuit breaker page; otherwise requests receive `503 circuit_open`. Review the threshold and fallback list after upgrading. New installations default to `16` concurrent requests, while upgrades keep the saved limit in **Settings → Request concurrency**. Circuit history is stored in `/etc/aigateway/circuit-history.json`, and configuration and history are preserved across the upgrade.
 5. If you relied on vault redaction, remove sensitive content on the client before resuming requests. Existing encrypted vault files are not opened or automatically deleted. When upgrading from a version older than v1.1.7, you can send two short requests concurrently with the same quota-limited key to check the admission and settlement behavior introduced in that release.
 
 ### Quick setup
@@ -363,14 +375,14 @@ New and rotated downstream keys use the `sk-` prefix; existing `aigw_` keys rema
 
 ### Architectures and test status
 
-IPK download links for the four architectures in the [v1.1.10 release](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.10):
+IPK download links for the four architectures in the [v1.1.11 release](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.11):
 
-- [`aarch64_cortex-a53`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.10/luci-app-aigateway_1.1.10_aarch64_cortex-a53.ipk)
-- [`aarch64_cortex-a72`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.10/luci-app-aigateway_1.1.10_aarch64_cortex-a72.ipk)
-- [`aarch64_generic`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.10/luci-app-aigateway_1.1.10_aarch64_generic.ipk)
-- [`x86_64`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.10/luci-app-aigateway_1.1.10_x86_64.ipk)
+- [`aarch64_cortex-a53`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.11/luci-app-aigateway_1.1.11_aarch64_cortex-a53.ipk)
+- [`aarch64_cortex-a72`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.11/luci-app-aigateway_1.1.11_aarch64_cortex-a72.ipk)
+- [`aarch64_generic`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.11/luci-app-aigateway_1.1.11_aarch64_generic.ipk)
+- [`x86_64`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.11/luci-app-aigateway_1.1.11_x86_64.ipk)
 
-If installation fails, provide your device model, the output of `opkg print-architecture`, and the installation log. All four v1.1.10 IPKs were cross-built and their SHA-256 checksums verified. The checksum file is on the release page. Installation on a router has not been tested.
+If installation fails, provide your device model, the output of `opkg print-architecture`, and the installation log. All four v1.1.11 IPKs were cross-built and their SHA-256 checksums verified. The checksum file is on the release page. Installation on a router has not been tested.
 
 ### Troubleshooting
 
@@ -389,7 +401,7 @@ Requires Go 1.24 or newer and Python 3. Example commands:
 
 ```sh
 for arch in aarch64_cortex-a53 aarch64_cortex-a72 aarch64_generic x86_64; do
-  python3 openwrt/build-ipk.py --arch "$arch" --version 1.1.10 || exit 1
+  python3 openwrt/build-ipk.py --arch "$arch" --version 1.1.11 || exit 1
 done
 
 go test -race ./...

@@ -2,20 +2,20 @@
 
 The IPK contains the gateway binary, a procd service, and the LuCI configuration page at **Services → AI Gateway**. It targets OpenWrt releases and derivatives that use `opkg` and provide LuCI and ucode (for example, OpenWrt 24.10).
 
-## Install v1.1.10
+## Install v1.1.11
 
-Run `opkg print-architecture` on the router and choose the matching IPK from the [v1.1.10 release](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.10), or build it locally as described below:
+Run `opkg print-architecture` on the router and choose the matching IPK from the [v1.1.11 release](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/tag/v1.1.11), or build it locally as described below:
 
-- [`aarch64_cortex-a53`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.10/luci-app-aigateway_1.1.10_aarch64_cortex-a53.ipk)
-- [`aarch64_cortex-a72`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.10/luci-app-aigateway_1.1.10_aarch64_cortex-a72.ipk)
-- [`aarch64_generic`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.10/luci-app-aigateway_1.1.10_aarch64_generic.ipk)
-- [`x86_64`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.10/luci-app-aigateway_1.1.10_x86_64.ipk)
+- [`aarch64_cortex-a53`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.11/luci-app-aigateway_1.1.11_aarch64_cortex-a53.ipk)
+- [`aarch64_cortex-a72`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.11/luci-app-aigateway_1.1.11_aarch64_cortex-a72.ipk)
+- [`aarch64_generic`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.11/luci-app-aigateway_1.1.11_aarch64_generic.ipk)
+- [`x86_64`](https://github.com/shorekeeper-blackshore/openwrt-ai-gateway/releases/download/v1.1.11/luci-app-aigateway_1.1.11_x86_64.ipk)
 
 Upload the IPK from LuCI’s software page or copy it to `/tmp/` on the router and install over SSH (substitute your actual architecture):
 
 ```sh
 opkg update
-opkg install /tmp/luci-app-aigateway_1.1.10_aarch64_generic.ipk
+opkg install /tmp/luci-app-aigateway_1.1.11_aarch64_generic.ipk
 ```
 
 ## Upgrade from v1.1.x
@@ -28,11 +28,11 @@ opkg install /tmp/luci-app-aigateway_1.1.10_aarch64_generic.ipk
 
 ## Build locally (optional)
 
-From the repository root, use Python 3 and Go 1.24 or newer. Set `--arch` to the value reported by `opkg print-architecture` on the target and pass `--version 1.1.10` explicitly. To build all four package variants:
+From the repository root, use Python 3 and Go 1.24 or newer. Set `--arch` to the value reported by `opkg print-architecture` on the target and pass `--version 1.1.11` explicitly. To build all four package variants:
 
 ```sh
 for arch in aarch64_cortex-a53 aarch64_cortex-a72 aarch64_generic x86_64; do
-  python3 openwrt/build-ipk.py --arch "$arch" --version 1.1.10 || exit 1
+  python3 openwrt/build-ipk.py --arch "$arch" --version 1.1.11 || exit 1
 done
 ```
 
